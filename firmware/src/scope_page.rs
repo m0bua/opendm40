@@ -368,13 +368,6 @@ pub(super) struct Sp {
     /// A touch that began on the panel / the wide graph's right edge: its
     /// touch-down x (the panel's own swipe, by the drag's travel).
     edge_x0: Option<u16>,
-    /// The cursor tab hidden (a drag down from it; back with a swipe up
-    /// from the measurement bar).
-    pub cur_hide: bool,
-    /// A touch that began on the measurement bar with the cursor tab
-    /// hidden, at `edge_p0`.
-    edge_y0: bool,
-    edge_p0: Point,
     /// REF (scope_ref.rs): a request waiting for the stopped record (1;
     /// 2: the scope ran, runs again after the save), its record being
     /// saved, the run to resume then.
@@ -476,9 +469,6 @@ impl Sp {
             swipes: false,
             wide: false,
             edge_x0: None,
-            cur_hide: false,
-            edge_y0: false,
-            edge_p0: Point { x: 0, y: 0 },
             meas_bref: false,
             ref_pend: 0,
             ref_saving: false,
@@ -706,7 +696,7 @@ impl App {
             fft_hz: sp.fft_hz,
             fft: sp.fft_view,
             runt_row: (s.ttype == crate::trigsoft::RUNT).then_some(s.runt_row as i16),
-            cur_tab: self.sp_cur_state(),
+            cur_tab: 0,
             // The source badge on the Scope page of builds with the stream
             // ISR (none in the combined view, none without: the stock page).
             // (The MCX | DMM source badge is gone, owner 2026-11-02: the
@@ -934,12 +924,6 @@ impl App {
     #[inline(never)] // size
     fn sp_wide_on(&self) -> bool {
         self.sp.wide && matches!(self.view, View::Scope | View::DmmScope)
-    }
-
-    /// Show (`on`) or hide the cursor tab.
-    fn sp_cur_show(&mut self, on: bool, now: u64) {
-        self.beep(now, 30);
-        self.sp.cur_hide = !on;
     }
 
     /// Hide (`on`) or bring back the right panel.

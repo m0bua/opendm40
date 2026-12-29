@@ -1558,6 +1558,9 @@ impl App {
         self.meas_res2.v[7] = if c2 { x2_1 } else { f32::NAN };
         self.meas_res2.v[8] = if c2 { xf } else { f32::NAN };
         self.meas_res2.v[17] = if c2 && self.cur.y_on { rows * self.ch2.vdiv } else { f32::NAN };
+        if crate::scope_stat::any() {
+            self.sp_stat_push_c(true);
+        }
     }
 
     fn cursors_from_selection(&mut self) {

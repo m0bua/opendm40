@@ -380,8 +380,6 @@ impl App {
             << 24;
         // [5] bit 27: Trigger > Counter.
         p[5] |= (self.scope.fcnt.want as u32) << 27;
-        // [5] bit 28: the CUR tab is hidden (0 = shown, including older records).
-        p[5] |= (self.sp.cur_hide as u32) << 28;
         // [6]: Settings > Display > Accent index; [7]: encoding marker for
         // migration from the previous XOR-blue-default encoding.
         p[6] = ui::accent_index() as u32;
@@ -389,9 +387,8 @@ impl App {
     }
 
     /// Preferences kept through a power-off regardless of Mode Remember:
-    /// the CH2 / GEN / math colours, UI accent, and whether the CUR tab is hidden.
+    /// the CH2 / GEN / math colours and UI accent.
     pub(crate) fn sp_restore_preferences(&mut self, p: &[u32]) {
-        self.sp.cur_hide = p[5] >> 28 & 1 != 0;
         let accent = if p[7] == 0xA7CC_0001 {
             (p[6] & 0xF) as u8
         } else {

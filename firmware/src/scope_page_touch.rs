@@ -69,7 +69,6 @@ impl App {
         }
         if let Gesture::Down(_) = g {
             self.sp.edge_x0 = None;
-            self.sp.edge_y0 = false;
         }
         if self.view == View::DmmScope {
             // Combined view: DMM keys; the strip and the function band keep
@@ -106,10 +105,7 @@ impl App {
         // opendm40 (owner 2026-11-07): the right panel hides with a swipe
         // right on it and comes back with a swipe left from the screen's
         // right edge (EDGE_X.., where no marker is grabbed: not a graph
-        // touch there, so its release is a swipe). The combined view too
-        // (owner 2026-12-05). The cursor tab (owner 2026-12-05): hidden by
-        // a drag down from it (`sp_move`), back with a swipe up from the
-        // measurement bar (CUR_EDGE_Y..).
+        // touch there, so its release is a swipe). The combined view too.
         if matches!(self.view, View::Scope | View::DmmScope) {
             const EDGE_X: u16 = su::EDGE_X;
             // The panel is 89 px wide: by the drag's travel (25 px right on
@@ -117,8 +113,6 @@ impl App {
             // (60 px within 800 ms).
             const HIDE_DX: u16 = 25;
             const SHOW_DX: u16 = 30;
-            const CUR_EDGE_Y: u16 = su::MEAS_BAR.y as u16;
-            const CUR_SHOW_DY: u16 = 25;
             match g {
                 Gesture::Down(p) if su::wide() && p.x >= EDGE_X => {
                     let m = self.sp_model(now);
@@ -128,29 +122,6 @@ impl App {
                     }
                 }
                 Gesture::Down(p) if !su::wide() && p.x >= su::PANEL_X as u16 => self.sp.edge_x0 = Some(p.x),
-                Gesture::Down(p) if self.sp.cur_hide && p.y >= CUR_EDGE_Y && (p.x as i16) < su::gr() => {
-                    let m = self.sp_model(now);
-                    if !matches!(su::graph_press(&m, su::TAP_OFF, self.sp.sel_v, self.sp.sel_h, self.sp.last_h, p.x as i16, p.y as i16), su::Press::Marker(..)) {
-                        self.sp.edge_y0 = true;
-                        self.sp.edge_p0 = p;
-                        return Some(false);
-                    }
-                }
-                Gesture::Drag(_, p, _) | Gesture::Move(_, p) if self.sp.edge_y0 => {
-                    if p.y + CUR_SHOW_DY <= self.sp.edge_p0.y {
-                        self.sp.edge_y0 = false;
-                        self.sp_cur_show(true, now);
-                        return Some(true);
-                    }
-                    return Some(false);
-                }
-                // (A tap there: the statistics below.)
-                Gesture::Tap(_) if self.sp.edge_y0 => self.sp.edge_y0 = false,
-                Gesture::SwipeUp if self.sp.edge_y0 => {
-                    self.sp.edge_y0 = false;
-                    self.sp_cur_show(true, now);
-                    return Some(false);
-                }
                 Gesture::Drag(_, p, _) | Gesture::Move(_, p) if self.sp.edge_x0.is_some() => {
                     let x0 = self.sp.edge_x0.unwrap_or(0);
                     if !su::wide() && p.x >= x0 + HIDE_DX {
@@ -351,15 +322,8 @@ impl App {
     /// One move report of the scope touch.
     pub(super) fn sp_move(&mut self, p: Point, now: u64) {
         let Some(mut t) = self.sp.touch else { return };
-        // A press on the cursor tab moves nothing: a drag down from it
-        // hides the tab (owner 2026-12-05; the tab is 20 px above the
-        // measurement bar).
+        // A press on the cursor tab moves nothing.
         if self.sp.cur_press {
-            if p.y as i32 >= t.p0.y as i32 + 12 {
-                self.sp.cur_press = false;
-                self.sp.touch = None;
-                self.sp_cur_show(false, now);
-            }
             return;
         }
         t.last = p;
@@ -611,7 +575,7 @@ impl App {
             self.sp.cur_press = false;
             if t.still() {
                 self.beep(now, 30);
-                self.sp_cur_cycle();
+                self.sp_cur_toggle(1);
             }
             return;
         }
@@ -658,18 +622,15 @@ impl App {
         self.scope_set(st, now);
     }
 
-    /// UF-08 cursor tab: off -> X -> Y -> off. The cursors are the stock
-    /// cursor measurements (X2-1 + Xf, Y2-1) in the measurement row; the
-    /// selection from before the first tap comes back with "off".
-    pub(super) fn sp_cur_cycle(&mut self) {
+    /// Toggle one cursor axis, preserving the other axis and measurements.
+    pub(super) fn sp_cur_toggle(&mut self, axis: u8) {
         const XS: [u8; 2] = [7, 8];
-        // Y: Y2-1 of CH1, and of CH2 (its V/div) while CH2 is shown.
         const YS: [u8; 1] = [17];
         const YS2: [u8; 2] = [17, 17 | crate::scope_meas::CH2];
         let cur = |id: &u8| XS.contains(&crate::scope_meas::item(*id)) || YS.contains(&crate::scope_meas::item(*id));
-        let state = self.sp_cur_state();
+        let state = self.sp_cur_state() ^ axis;
         let base = match self.sp.cur_saved {
-            Some(b) if state != su::CUR_OFF => b,
+            Some(b) => b,
             _ => {
                 let b = (self.meas_sel, self.meas_n);
                 self.sp.cur_saved = Some(b);
@@ -679,25 +640,15 @@ impl App {
         let rest = base.0[..base.1].iter().copied().filter(|id| !cur(id));
         let mut sel = [0u8; crate::scope_meas::MAX_SEL];
         let mut n = 0;
-        let lead: &[u8] = match state {
-            su::CUR_OFF => &XS,
-            su::CUR_X if self.ch2.on => &YS2,
-            su::CUR_X => &YS,
-            _ => &[],
-        };
-        if lead.is_empty() {
-            // Back to the saved selection.
-            sel = base.0;
-            n = base.1;
-            self.sp.cur_saved = None;
-        } else {
-            for id in lead.iter().copied().chain(rest) {
-                if n < crate::scope_meas::MAX_SEL {
-                    sel[n] = id;
-                    n += 1;
-                }
+        let x: &[u8] = if state & 1 != 0 { &XS } else { &[] };
+        let y: &[u8] = if state & 2 == 0 { &[] } else if self.ch2.on { &YS2 } else { &YS };
+        for id in x.iter().copied().chain(y.iter().copied()).chain(rest) {
+            if n < crate::scope_meas::MAX_SEL {
+                sel[n] = id;
+                n += 1;
             }
         }
+        if state == 0 { self.sp.cur_saved = None; }
         self.meas_sel = sel;
         self.meas_n = n;
         self.cursors_from_selection();
@@ -705,22 +656,13 @@ impl App {
         self.sp_cells();
     }
 
-    /// Cursor tab state from the measurement selection.
+    /// Cursor axes enabled in the measurement selection.
     pub(super) fn sp_cur_state(&self) -> u8 {
-        if self.sp.cur_hide {
-            return 0;
-        }
         let sel = &self.meas_sel[..self.meas_n];
         let has = |id: u8| sel.iter().any(|&s| crate::scope_meas::item(s) == id);
         let x = has(7) || has(8);
         let y = has(17);
-        match (x, y) {
-            (true, false) => su::CUR_X,
-            (false, true) => su::CUR_Y,
-            (false, false) => su::CUR_OFF,
-            // Both (chosen in the Measure tab): the next tap turns them off.
-            _ => su::CUR_Y,
-        }
+        x as u8 | (y as u8) << 1
     }
 
     pub(super) fn sp_recentre(&mut self, now: u64) {

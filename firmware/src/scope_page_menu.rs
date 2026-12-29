@@ -183,13 +183,13 @@ impl App {
     #[inline]
     pub(crate) fn sp_stat_push(&mut self) {
         if crate::scope_stat::any() {
-            self.sp_stat_push_c();
+            self.sp_stat_push_c(false);
         }
     }
 
     #[inline(never)]
     #[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
-    pub(super) fn sp_stat_push_c(&mut self) {
+    pub(crate) fn sp_stat_push_c(&mut self, cursors_only: bool) {
         for k in 0..crate::scope_stat::CELLS {
             let c = crate::scope_stat::st().c[k];
             if !c.on {
@@ -201,9 +201,33 @@ impl App {
             }
             let sel = c.sel;
             let id = crate::scope_meas::item(sel);
+            if cursors_only && id != 7 && id != 17 { continue; }
             let c2 = crate::scope_meas::is_ch2(sel);
             let res = if c2 { &self.meas_res2 } else { &self.meas_res };
             let amps = if c2 && !crate::scope_meas::is_inter(sel) { crate::scope_ch2::store().scale().amps } else { self.sp.ch1_cur };
+            if id == 7 || id == 17 {
+                let values = if id == 7 {
+                    let trigger = su::col_of_eng(self.scope.s.hpos) as f32;
+                    let scale = scope::SDIV[self.scope.s.tb] / su::DIV_W as f32;
+                    let a = (self.cur.x[0] as f32 - trigger) * scale;
+                    let b = (self.cur.x[1] as f32 - trigger) * scale;
+                    [a, b, (b - a).abs()]
+                } else {
+                    let (pos, scale) = if c2 { (self.ch2.pos as i32, self.ch2.vdiv) } else { (self.scope.s.pos, self.scope.vdiv()) };
+                    let zero = 140.0 + pos as f32;
+                    let a = (zero - self.cur.y[0] as f32) * 4.0 * scale / 141.0;
+                    let b = (zero - self.cur.y[1] as f32) * 4.0 * scale / 141.0;
+                    [a, b, b - a]
+                };
+                crate::scope_stat::positions(k, if id == 7 { "X" } else { "Y" }, values, &|b: &mut [u8; 24], x: f32| {
+                    let n = crate::scope_meas::format_unit(b, id, x, amps).len();
+                    let mut p = b[..n].iter().position(|&c| c == b':').map_or(0, |p| p + 1);
+                    while p < n && b[p] == b' ' { p += 1; }
+                    b.copy_within(p..n, 0);
+                    n - p
+                });
+                continue;
+            }
             crate::scope_stat::push(k, res.v[id as usize], &|b: &mut [u8; 24], x: f32| {
                 let n = crate::scope_meas::format_unit(b, id, x, amps).len();
                 let p = b[..n].iter().position(|&c| c == b':').map_or(0, |p| p + 1);
@@ -284,6 +308,7 @@ impl App {
             meas: self.meas_sel,
             meas_n: self.meas_n as u8,
             roll: self.roll,
+            cursor: self.sp_cur_state(),
             persist: self.sp.persist,
             hires: self.sp.hires,
             decay: self.sp.decay,
@@ -737,6 +762,7 @@ impl App {
                 self.sp.hires = on;
                 self.sp_settings_changed();
             }
+            su::MfHit::Cursor(axis) => self.sp_cur_toggle(axis),
             su::MfHit::Decay(up) => {
                 let n = crate::scope_dpo::DECAY_MS.len() as u8;
                 self.sp.decay = if up { (self.sp.decay + 1).min(n - 1) } else { self.sp.decay.saturating_sub(1) };

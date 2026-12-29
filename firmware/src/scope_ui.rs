@@ -3507,6 +3507,8 @@ pub struct PopVals {
     pub meas: [u8; crate::scope_meas::MAX_SEL],
     pub meas_n: u8,
     pub roll: bool,
+    /// Cursor axes: bit 0 X, bit 1 Y.
+    pub cursor: u8,
     /// Display > Hi-res.
     pub hires: bool,
     /// Display > Decay (scope_dpo::DECAY_MS index; shown with DPO / HOT).
@@ -3840,6 +3842,19 @@ pub fn draw_mf(tab: u8, v: &PopVals) {
             fill_text(GT_LABEL, pc, C_POP_BG, sf::SC_F16, GT_LABEL, "Trace (GEN / REF):", C_FILL, 1, 0);
             // Off / the computed GEN trace / REF (scope_ref.rs) in its place.
             option_list(GT_LIST, pc, &["Off", "REF"], 44, v.ref_on as usize);
+            fill_text(rect(214, 163, 180, 20), pc, C_POP_BG, sf::SC_F16, rect(214, 163, 180, 20), "Cursors:", C_FILL, 1, 0);
+            for (i, label) in ["X", "Y"].iter().enumerate() {
+                let r = rect(CURSOR_BUTTON.x + i as i16 * 48, CURSOR_BUTTON.y, 44, CURSOR_BUTTON.h);
+                let active = v.cursor & (1 << i) != 0;
+                let bg = if active {
+                    crate::ui::accent_colour()
+                } else {
+                    C_POP_BG
+                };
+                fill_c(r, pc, C_BAR);
+                let inner = rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+                fill_text_on(inner, pc, bg, C_BAR, sf::SC_F16, inner, label, C_WHITE, 8, 0);
+            }
             // DMM V/div remains adjustable from Display.
             fill_c(rect(14, 211, 399, 49), pc, C_POP_BG);
             if v.ch2_on {
@@ -3935,6 +3950,7 @@ pub const DK_MINUS: Rect = rect(98, 106, 30, 18);
 pub const DK_VALUE: Rect = rect(130, 106, 40, 18);
 pub const DK_PLUS: Rect = rect(172, 106, 30, 18);
 pub const GT_LIST: Rect = rect(24, 183, 132, 24);
+pub const CURSOR_BUTTON: Rect = rect(214, 183, 92, 24);
 pub const C2_MINUS: Rect = rect(214, 235, 36, 20);
 pub const C2_VALUE: Rect = rect(254, 235, 104, 20);
 pub const C2_PLUS: Rect = rect(362, 235, 36, 20);
@@ -3981,6 +3997,7 @@ pub enum MfHit {
     Default,
     Roll(bool),
     HiRes(bool),
+    Cursor(u8),
     /// Display > Decay - / + (DPO / HOT).
     Decay(bool),
     Persist(u8),
@@ -4067,6 +4084,8 @@ pub fn mf_hit(tab: u8, v: &PopVals, x: i16, y: i16) -> MfHit {
                 MfHit::Bright
             } else if rect(204, 119, 210, 36).has(x, y) {
                 MfHit::Grid
+            } else if near(CURSOR_BUTTON) {
+                MfHit::Cursor(if x < CURSOR_BUTTON.x + 46 { 1 } else { 2 })
             } else if let Some(i) = option_hit(GT_LIST, 2, 44, x, y) {
                 MfHit::Trace(if i == 1 { 2 } else { 0 })
             } else if v.ch2_on && near(C2_MINUS) {

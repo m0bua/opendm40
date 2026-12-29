@@ -456,7 +456,7 @@ pub fn format_unit<'a>(buf: &'a mut [u8; 24], id: u8, v: f32, amps: bool) -> &'a
         put(buf, name.as_bytes());
     }
     put(buf, b":");
-    if !v.is_finite() || (v < 0.0 && !matches!(unit, Unit::V | Unit::Deg | Unit::Ds | Unit::Db)) {
+    if !v.is_finite() || (v < 0.0 && id != 7 && !matches!(unit, Unit::V | Unit::Deg | Unit::Ds | Unit::Db)) {
         put(buf, b" --");
         return core::str::from_utf8(&buf[..n]).unwrap_or("");
     }

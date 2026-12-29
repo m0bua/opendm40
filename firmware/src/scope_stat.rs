@@ -120,6 +120,38 @@ pub fn off_all() {
     }
 }
 
+/// Display the two cursor positions and their difference in a measurement box.
+#[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
+pub fn positions(k: usize, axis: &str, values: [f32; 3], fmt: &dyn Fn(&mut [u8; 24], f32) -> usize) {
+    let Some(c) = st().c.get_mut(k) else { return };
+    if !c.on { return; }
+    let mut b = [0u8; 24];
+    for (j, value) in values.into_iter().enumerate() {
+        let mut t = Txt::new(axis);
+        t.push(["1 ", "2 ", "2-1 "][j]);
+        if value.is_finite() {
+            let n = fmt(&mut b, value);
+            t.push(core::str::from_utf8(&b[..n]).unwrap_or("--"));
+        } else {
+            t.push("--");
+        }
+        c.set(j + if axis == "Y" { 1 } else { 0 }, t);
+    }
+    if axis == "X" {
+        let mut t = Txt::new("Xf ");
+        if values[2].is_finite() && values[2] > 0.0 {
+            let s = crate::scope_meas::format_unit(&mut b, 8, 1.0 / values[2], false);
+            t.push(s.split_once(':').map_or(s, |(_, v)| v.trim_start()));
+        } else {
+            t.push("--");
+        }
+        c.set(3, t);
+    } else {
+        c.set(0, Txt::EMPTY);
+    }
+}
+
 /// A new value of cell `k`'s item; `fmt` writes a value in its unit.
 #[inline(never)]
 #[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
