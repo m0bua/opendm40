@@ -426,6 +426,7 @@ impl App {
                 let i = (k - 3) as usize;
                 self.cur.y[i] = (self.cur.y[i] + rows).clamp(1, 279);
                 self.cursor_values();
+                self.sp_cells();
                 self.sp_code(5 + 10 * i as u8);
                 return;
             }
@@ -494,6 +495,7 @@ impl App {
                 let i = (k - 2) as usize;
                 self.cur.x[i] = (self.cur.x[i] as i32 + dx).clamp(1, su::NCOL as i32) as u16;
                 self.cursor_values();
+                self.sp_cells();
                 self.sp_code(4 + 10 * i as u8);
             }
             _ => {}
