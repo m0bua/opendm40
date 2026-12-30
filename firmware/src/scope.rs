@@ -63,6 +63,9 @@ pub fn rec_f32(off: u32) -> f32 {
 
 /// Screen = 400 columns, 10 divisions (graph height 280 rows, 8 x 35).
 pub const COLS: usize = 400;
+/// Last drawable trigger column. `COLS` is the graph's right boundary, with
+/// no samples to its right for a triggered acquisition.
+const HPOS_MAX: i32 = COLS as i32 - 1;
 /// Trigger search window (samples), as the stock software refinement
 /// around the comparator estimate (hwtrig path only).
 const WIN: usize = 800;
@@ -1247,7 +1250,7 @@ impl Scope {
         s.pcond = s.pcond.min(2);
         s.pwidth = if s.pwidth.is_finite() { s.pwidth.clamp(crate::trigsoft::W_MIN, crate::trigsoft::W_MAX) } else { 1e-3 };
         s.pos = s.pos.clamp(-392, 392);
-        s.hpos = s.hpos.clamp(0, COLS as i32);
+        s.hpos = s.hpos.clamp(0, HPOS_MAX);
         self.sync_levels(&mut s);
         // A comparator suspended by misses (hwtrig::note_miss: overdrive, a
         // settling front end, a bad map) gets another chance with a new
@@ -1397,7 +1400,11 @@ impl Scope {
         let win = n - self.screen;
         // Single / DIGitize: the trigger point at the trigger position of
         // the whole record (rec_split), not of its first screen.
-        let lo = self.rec_split().0.min(pre + win);
+        // `trig - pre` below must stay inside the record. At an extreme
+        // horizontal position the hardware split may report a smaller lower
+        // bound than the screen's required pre-trigger span; skip those
+        // crossings instead of constructing a wrapped record offset.
+        let lo = self.rec_split().0.max(pre).min(pre + win);
         // Pack once here (snapshot_mark), then search in the packed record.
         self.rec_base = cut as u64;
         self.snapshot_mark(cut, n, 0, None, false, 0);
@@ -1500,18 +1507,11 @@ impl Scope {
         Some((self.rec_view(), anchor, self.screen))
     }
 
-    /// Clamp a live pan so the trigger remains inside the available record
-    /// window; the renderer uses this same value for its marker and trace.
+    /// Keep the live pan's requested trigger position. The page's expanded
+    /// two-screen cache supplies the preview around it; clamping against each
+    /// capture's record bounds made the position shift as records changed.
     pub fn live_pan_hpos(&self, hpos: i32) -> i32 {
-        let len = self.stored_len;
-        let screen = self.screen;
-        let Some(anchor) = self.live_pan_anchor() else { return hpos.clamp(0, COLS as i32) };
-        let max_start = len - screen;
-        let min_pre = anchor.saturating_sub(max_start);
-        let max_pre = anchor.min(screen);
-        let requested = screen * hpos.clamp(0, COLS as i32) as usize / COLS;
-        let pre = requested.clamp(min_pre, max_pre);
-        ((pre * COLS + screen / 2) / screen) as i32
+        hpos.clamp(0, HPOS_MAX)
     }
 
     /// The running capture uses the short comparator ring. Its tail is safe
@@ -1560,7 +1560,7 @@ impl Scope {
         n.trig_row = s.trig_row.clamp(-10, 290);
         n.runt_row = s.runt_row.clamp(-10, 290);
         n.pos = s.pos.clamp(-392, 392);
-        n.hpos = s.hpos.clamp(0, COLS as i32);
+        n.hpos = s.hpos.clamp(0, HPOS_MAX);
         self.sync_levels(&mut n);
         self.s = n;
     }
@@ -2017,15 +2017,17 @@ impl Scope {
 
     /// As find_trigger, but the crossing closest to index `near` (the
     /// comparator's estimate) instead of the first one.
-    fn find_trigger_near(&self, d: Codes, near: usize) -> Option<usize> {
+    fn find_trigger_near(&self, d: Codes, near: usize, min: usize) -> Option<usize> {
         let mut best: Option<usize> = None;
         let mut from = 0;
         while from < d.len() {
             let Some(i) = self.find_trigger(d.sub(from, d.len())).map(|i| i + from) else { break };
-            if best.is_some_and(|b| b.abs_diff(near) <= i.abs_diff(near)) {
+            if i >= min && best.is_some_and(|b| b.abs_diff(near) <= i.abs_diff(near)) {
                 break; // crossings only get farther from here on
             }
-            best = Some(i);
+            if i >= min {
+                best = Some(i);
+            }
             from = i + 1;
         }
         best

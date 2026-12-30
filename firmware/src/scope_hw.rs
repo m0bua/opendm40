@@ -669,7 +669,12 @@ impl Scope {
                 // The crossing nearest the estimate: at slow rates the window
                 // spans several periods, and the first crossing in it was a
                 // period early (device: delta -250 samples at 100 ms/div).
-                let found = if lo < hi { self.find_trigger_near(data.sub(lo, hi), th - lo).map(|i| i + lo) } else { None };
+                // Search from the beginning of the record so the edge
+                // detector can see the far-side sample that arms its
+                // hysteresis. Only accept crossings inside the comparator's
+                // refinement window; starting at `lo` can miss a slow rising
+                // edge when its below-level arm point is just outside it.
+                let found = if lo < hi { self.find_trigger_near(data.sub(0, hi), th, lo) } else { None };
                 let t = match found {
                     Some(t) => {
                         self.hw.note_hit(t as i32 - th as i32);
