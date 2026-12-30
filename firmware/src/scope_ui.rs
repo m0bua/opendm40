@@ -320,13 +320,11 @@ pub const TRIG_BADGE: Rect = rect(352, 1, 62, 17);
 /// left 2 px beside the widest labels, "<500ms" is 45 px in the 12 px font).
 pub const TAB_L: Rect = rect(IN_X + 5, 280, 52, 17);
 pub const TAB_R: Rect = rect(GR - 75, 280, 52, 17);
-/// "Corners" tap zones (80 x 73 px, about 13.6 x 12.4 mm); the left one
-/// starts after the left-strip glyphs (x <= 12), the right one reaches the
-/// frame. A marker grab zone (`grab_rect`) wins over them where they meet,
-/// except on a drawn tab (`graph_press`); the tabs end before the marker
-/// glyph columns (x 1..12, 401..412).
-pub const ZONE_L: Rect = rect(IN_X + 5, 228, 80, 73);
-pub const ZONE_R: Rect = rect(GR - 80, 228, 80, 73);
+/// Enlarged timebase hit zones (80 x 56 px) around the bottom-corner tabs.
+/// They stay inside the graph, clear of the lower measurement strip, and
+/// leave an outer margin for the side markers. Marker grabs still win.
+pub const ZONE_L: Rect = rect(IN_X + 5, 244, 80, 56);
+pub const ZONE_R: Rect = rect(GR - 96, 244, 80, 56);
 /// `Model::tabs` bits.
 pub const TAB_SHOW_L: u8 = 1;
 pub const TAB_SHOW_R: u8 = 2;
@@ -337,10 +335,11 @@ pub const TAB_PRESS_R: u8 = 8;
 pub const TAP_HALVES: u8 = 0;
 pub const TAP_CORNERS: u8 = 1;
 pub const TAP_OFF: u8 = 2;
+pub const TAP_INVISIBLE: u8 = 3;
 /// The default tap-step mode (the owner's corner zones). Persisted XOR this
 /// value, so a record without the field restores it.
 pub const TAP_DEFAULT: u8 = TAP_CORNERS;
-pub const TAP_NAMES: [&str; 3] = ["Halves (stock)", "Corners", "Off"];
+pub const TAP_NAMES: [&str; 4] = ["Halves (stock)", "Corners", "Off", "Invisible (corners)"];
 
 /// Persisted tap-step code (2 bits): the mode XOR TAP_DEFAULT, so a record
 /// written before the setting existed (0) restores the default.
@@ -351,7 +350,7 @@ pub fn tap_code(mode: u8) -> u32 {
 /// Tap-step mode of a persisted code (an unknown code: the default).
 pub fn tap_decode(code: u32) -> u8 {
     let m = (code & 3) as u8 ^ TAP_DEFAULT;
-    if m > TAP_OFF { TAP_DEFAULT } else { m }
+    if m > TAP_INVISIBLE { TAP_DEFAULT } else { m }
 }
 /// Corners: holding a zone still steps again after REPEAT_FIRST_MS, then
 /// every REPEAT_MS.
@@ -3409,6 +3408,8 @@ pub fn tap_zone(mode: u8, x: i16, y: i16) -> Option<bool> {
         TAP_HALVES if inner().has(x, y) => Some(x <= scol(GCX) - 6),
         TAP_CORNERS if ZONE_L.has(x, y) => Some(true),
         TAP_CORNERS if ZONE_R.has(x, y) => Some(false),
+        TAP_INVISIBLE if ZONE_L.has(x, y) => Some(true),
+        TAP_INVISIBLE if ZONE_R.has(x, y) => Some(false),
         _ => None,
     }
 }
@@ -3493,7 +3494,7 @@ impl Arm {
     /// REPEAT_MS).
     pub fn repeat(&mut self, mode: u8, still: bool, now: u64) -> Option<bool> {
         let s = self.side?;
-        if mode != TAP_CORNERS || !still || !repeat_due(self.t0, self.rep as u32, now) {
+        if !matches!(mode, TAP_CORNERS | TAP_INVISIBLE) || !still || !repeat_due(self.t0, self.rep as u32, now) {
             return None;
         }
         self.rep = self.rep.saturating_add(1);

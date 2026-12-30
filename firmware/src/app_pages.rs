@@ -149,7 +149,7 @@ impl App {
         vals[ui::S_TEMP_UNIT as usize] = if self.dmm.temp_f() { "\u{2109} (Fahrenheit)" } else { "\u{2103} (Celsius)" };
         vals[ui::S_SWIPE as usize] = if self.sp.swipes { "Top bar" } else { "Off (stock)" };
         vals[ui::S_PRESS as usize] = if self.sp.press_fx { "ON" } else { "OFF (stock)" };
-        vals[ui::S_TAP_STEP as usize] = crate::scope_ui::TAP_NAMES[self.sp.tap_mode.min(2) as usize];
+        vals[ui::S_TAP_STEP as usize] = crate::scope_ui::TAP_NAMES[self.sp.tap_mode.min(3) as usize];
         vals[ui::S_JACK as usize] = alert_mask_name(&mut ab, self.dmm.alert_mask());
         vals[ui::S_ALARM as usize] = crate::danger::NAMES[self.alarm_mode.min(2) as usize];
         vals[ui::S_USB as usize] = ui::usb_disk_name(self.usb_ro_drawn.0, self.usb_ro_drawn.1);
@@ -724,11 +724,12 @@ impl App {
                     ui::S_SWIPE => self.sp.swipes = !self.sp.swipes,
                     ui::S_PRESS => self.sp.press_fx = !self.sp.press_fx,
                     ui::S_TAP_STEP => {
-                        // Scope tap step: Corners -> Halves (stock) -> Off.
-                        use crate::scope_ui::{TAP_CORNERS, TAP_HALVES, TAP_OFF};
+                        // Scope tap step: cycle through the four scale gestures.
+                        use crate::scope_ui::{TAP_CORNERS, TAP_HALVES, TAP_INVISIBLE, TAP_OFF};
                         self.sp.tap_mode = match self.sp.tap_mode {
                             TAP_CORNERS => TAP_HALVES,
                             TAP_HALVES => TAP_OFF,
+                            TAP_OFF => TAP_INVISIBLE,
                             _ => TAP_CORNERS,
                         };
                     }
