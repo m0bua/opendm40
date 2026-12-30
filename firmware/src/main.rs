@@ -99,7 +99,6 @@ use usb_device::prelude::*;
 use clock::Clock;
 
 /// System control block: application interrupt and reset control.
-const SCB_AIRCR: u32 = 0xE000_ED0C;
 
 /// Watchdog policy (see the end of this file): the main loop feeds the FWDGT
 /// until a deadline, INITIAL_HOLD_MS after start (in effect: for as long as
@@ -426,7 +425,7 @@ fn run(mut clk: Clock, app: &'static mut app::App) -> ! {
             // the big loads off, the SPI flash idle.
             app.quiesce_for_reset(&mut clk);
             let _ = spiflash::wait_idle(3000);
-            unsafe { mmio::w32(SCB_AIRCR, 0x05FA_0004) };
+            boot::sysreset();
         }
 
         dev.poll(&mut [&mut tmc, &mut msc]);

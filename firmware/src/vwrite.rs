@@ -1369,6 +1369,7 @@ fn commit(dev: &mut dyn BlockDevice, chain: &[u8], size: u32, main: u32) -> bool
 /// host). True if there was anything.
 pub fn release_all(reset: bool) -> bool {
     let w = w();
+    let pending_fw = if reset && matches!(w.fw, Fw::Ask | Fw::Asked) { Some(w.fw) } else { None };
     let had = w.session || w.boot != 0 || w.fat1 != 0 || w.rec.iter().any(|r| r.slot != 0) || w.pair.iter().any(|p| p.c != 0) || w.st.iter().any(|x| x.c != 0);
     // A file moved into a host directory (the trash) that is still there:
     // the host deleted it (poll deletes it, as a whole delete); every other
@@ -1393,6 +1394,9 @@ pub fn release_all(reset: bool) -> bool {
     w.last = 0;
     w.done = (0, 0, 0, 0);
     w.end_at = 0;
+    if let Some(fw) = pending_fw {
+        w.fw = fw;
+    }
     if reset {
         w.locks = false;
     }
