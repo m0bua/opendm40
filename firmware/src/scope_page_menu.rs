@@ -4,22 +4,23 @@
 use super::*;
 
 fn gen_freq_step(freq: u32, up: bool) -> u32 {
+    // Use the same 1-5 progression in every decade: 1, 5, 10, 50,
+    // 100, 500, ... This gives the side-panel +/- controls predictable
+    // jumps without the extra 2x stops of the usual 1-2-5 sequence.
+    let freq = freq.clamp(gen::F_MIN, gen::F_MAX);
     let mut decade = 1u32;
-    while decade <= freq / 10 && decade < gen::F_MAX {
+    while decade <= freq / 10 && decade <= gen::F_MAX / 10 {
         decade *= 10;
     }
+    let five = decade.saturating_mul(5);
     let next = if up {
-        if freq < decade.saturating_mul(2) { decade.saturating_mul(2) }
-        else if freq < decade.saturating_mul(5) { decade.saturating_mul(5) }
-        else { decade.saturating_mul(10) }
-    } else if freq <= decade {
-        if decade >= 10 { decade / 2 * 5 } else { gen::F_MIN }
-    } else if freq <= decade.saturating_mul(2) {
+        if freq < five { five } else { decade.saturating_mul(10) }
+    } else if freq > five {
+        five
+    } else if freq > decade {
         decade
-    } else if freq <= decade.saturating_mul(5) {
-        decade.saturating_mul(2)
     } else {
-        decade.saturating_mul(5)
+        decade / 10 * 5
     };
     next.clamp(gen::F_MIN, gen::F_MAX)
 }
@@ -299,7 +300,7 @@ impl App {
     pub(super) fn sp_popvals(&self) -> su::PopVals {
         let s = &self.scope.s;
         let mut gen_freq = su::Buf::new();
-        su::fmt_s125(&mut gen_freq, self.gen.s.freq_hz as f32);
+        su::fmt_gen_freq(&mut gen_freq, self.gen.s.freq_hz);
         let mut gen_amp = [0u8; 16];
         let gen_amp = crate::dmm::format(&mut gen_amp, self.gen.s.amp_v, 1);
         let mut gen_amp_txt = su::Buf::new();

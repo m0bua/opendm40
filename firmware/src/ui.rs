@@ -30,11 +30,11 @@ const CHART_FRAME: Color = 0x630C;
 const CHART_GRID: Color = 0x4208;
 pub const BTN: Color = 0x2966; // (40, 44, 48) buttons / boxes
 /// Settings > Display > Accent: the default blue, the other oscilloscope
-/// channel colours darkened (Purple / Brown lighter), plus grey.
+/// channel colours darkened (Purple / Brown lighter), plus grey shades.
 pub const ACCENT_NAMES: [&str; 11] = ["Blue", "Red", "Orange", "Yellow", "Green", "Purple", "Brown", "Pink", "Gold", "Cyan", "Gray"];
 pub const ACCENT_DEFAULT: u8 = 0;
 const ACCENT_COLOURS: [Color; ACCENT_NAMES.len()] = [
-    0x0419, 0xB000, 0xB3A0, 0xB580, 0x02C0, 0x700E, 0x8924, 0xB452, 0xB4A0, 0x0596, 0x7BEF,
+    0x0419, 0xB000, VALUE, 0xB580, 0x02C0, 0x700E, 0x8924, 0xB452, 0xB4A0, 0x0596, 0x52AA,
 ];
 static ACCENT_INDEX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(ACCENT_DEFAULT);
 static DMM_VALUE_ACCENT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
@@ -51,6 +51,27 @@ pub fn accent_colour() -> Color {
     ACCENT_COLOURS[accent_index() as usize]
 }
 
+/// Slightly lighter foreground for text that uses the selected accent.
+pub fn accent_text_colour() -> Color {
+    match accent_index() {
+        1 => 0xF800, // red
+        4 => 0x07E0, // green
+        5 => 0x9A73, // purple
+        6 => 0xA34A, // brown
+        10 => 0x9CF3, // gray
+        _ => accent_colour(),
+    }
+}
+
+/// Foreground on a selected accent-coloured control.
+pub fn accent_ink() -> Color {
+    match accent_index() {
+        1 | 4 | 5 | 6 => accent_text_colour(),
+        10 => 0xFFFF,
+        _ => STATUS_FG,
+    }
+}
+
 pub fn accent_name() -> &'static str {
     ACCENT_NAMES[accent_index() as usize]
 }
@@ -64,7 +85,7 @@ pub fn set_dmm_value_accent(on: bool) {
 }
 
 fn dmm_value_colour() -> Color {
-    if dmm_value_accent() { accent_colour() } else { VALUE }
+    if dmm_value_accent() { accent_text_colour() } else { VALUE }
 }
 /// DMM readings (main value, extra digit, unit, mode glyph, aux values,
 /// meter strip): the stock value colour GUI_C_VALUE 0xFC40 (RGB 248,136,0;
@@ -581,8 +602,9 @@ fn btn_col(x: u16) -> usize {
 fn btn_pair(x: i16, y: i16, h: i16, c: Color, a: (sf::Font, &str, i16), b: (sf::Font, &str, i16), gap: i16) {
     let (wa, wb) = (sf::text_width(a.0, a.1, 0), sf::text_width(b.0, b.1, 0));
     let x0 = x + (BTN_W - (wa + gap + wb)) / 2;
-    sf::glyphs(a.0, rect(x0, y + a.2, wa + 1, h), a.1, STATUS_FG, c, 1, 0);
-    sf::glyphs(b.0, rect(x0 + wa + gap, y + b.2, wb + 1, h), b.1, STATUS_FG, c, 1, 0);
+    let ink = if c == accent_colour() { accent_ink() } else { STATUS_FG };
+    sf::glyphs(a.0, rect(x0, y + a.2, wa + 1, h), a.1, ink, c, 1, 0);
+    sf::glyphs(b.0, rect(x0 + wa + gap, y + b.2, wb + 1, h), b.1, ink, c, 1, 0);
 }
 
 /// Bottom button `i` (0..6) with its stock glyphs, in the box (x, y, BTN_W,
@@ -3597,22 +3619,23 @@ pub fn main_menu(combo: &str) {
 /// the gallery row 5), normal or pressed (ui-review #11: from touch-down).
 pub fn menu_item(i: usize, combo: &str, pressed: bool) {
     let bg = if pressed { accent_colour() } else { M_TILE };
+    let fg = if pressed { accent_ink() } else { STATUS_FG };
     sf::rbox(menu_item_rect(i), 8, bg, M_BG);
     if let Some(&(x, y, name, icon)) = TILES.get(i) {
         let g = char::from_u32(icon).unwrap_or(' ');
         let mut b = [0u8; 4];
-        sf::glyphs(ICONS, rect(x + 79, y + 25, 30, 30), g.encode_utf8(&mut b), STATUS_FG, bg, 8, 0);
-        sf::glyphs(sf::TEXT22, rect(x, y + 58, 190, 27), name, STATUS_FG, bg, 8, 0);
+        sf::glyphs(ICONS, rect(x + 79, y + 25, 30, 30), g.encode_utf8(&mut b), fg, bg, 8, 0);
+        sf::glyphs(sf::TEXT22, rect(x, y + 58, 190, 27), name, fg, bg, 8, 0);
     } else if i == 5 {
         // Gallery row above the tiles (FR-16).
-        sf::glyphs(sf::TEXT22, rect(46, 10, 388, 34), "Gallery: screenshots and logs", STATUS_FG, bg, 8, 0);
+        sf::glyphs(sf::TEXT22, rect(46, 10, 388, 34), "Gallery: screenshots and logs", fg, bg, 8, 0);
     } else {
         let mut t = [0u8; 48];
         let pre = b"Combined view: ";
         t[..pre.len()].copy_from_slice(pre);
         let k = combo.len().min(48 - pre.len());
         t[pre.len()..pre.len() + k].copy_from_slice(&combo.as_bytes()[..k]);
-        sf::glyphs(sf::TEXT22, rect(46, 280, 388, 34), core::str::from_utf8(&t[..pre.len() + k]).unwrap_or(""), STATUS_FG, bg, 8, 0);
+        sf::glyphs(sf::TEXT22, rect(46, 280, 388, 34), core::str::from_utf8(&t[..pre.len() + k]).unwrap_or(""), fg, bg, 8, 0);
     }
 }
 
@@ -3912,7 +3935,7 @@ pub fn settings(tab: u8, vals: &[&str]) {
         sf::rbox(r, 6, bg, M_BG);
         // Left-aligned, 5 px in: "Multimeter" (110 px in the stock
         // TEXT22) keeps 1.5 word spaces to the row labels.
-        sf::glyphs(sf::TEXT22, rect(r.x + ST_TAB_PAD, r.y, r.w - ST_TAB_PAD - 2, r.h), name, STATUS_FG, bg, 1, 0);
+        sf::glyphs(sf::TEXT22, rect(r.x + ST_TAB_PAD, r.y, r.w - ST_TAB_PAD - 2, r.h), name, if bg == accent_colour() { accent_ink() } else { STATUS_FG }, bg, 1, 0);
     }
     for (i, &id) in SET_TABS[tab].1.iter().enumerate() {
         let v = vals.get(id as usize).copied().unwrap_or("");
@@ -3922,8 +3945,8 @@ pub fn settings(tab: u8, vals: &[&str]) {
             continue;
         }
         let (bg, vfg) = match only {
-            None => (M_TILE, accent_colour()),
-            Some(p) if p.row as usize == i && p.part == 0 => if p.on { (accent_colour(), STATUS_FG) } else { (M_TILE, accent_colour()) },
+            None => (M_TILE, accent_text_colour()),
+            Some(p) if p.row as usize == i && p.part == 0 => if p.on { (accent_colour(), accent_ink()) } else { (M_TILE, accent_text_colour()) },
             Some(_) => continue,
         };
         sf::rbox(r, 6, bg, M_BG);
@@ -3949,7 +3972,7 @@ fn st_stepper(i: usize, id: u8, val: &str, only: Option<RowPress>) {
         let name = SET_NAMES[id as usize];
         sf::glyphs(sf::TEXT22, rect(ST_TXT_X, r.y, ST_MINUS_X - 4 - ST_TXT_X, r.h), name, STATUS_FG, M_TILE, 1, 0);
         let vx = ST_MINUS_X + ST_KEY_W + 4;
-        sf::glyphs(sf::TEXT22, rect(vx, r.y, ST_PLUS_X - 4 - vx, r.h), val, accent_colour(), M_TILE, 8, 0);
+        sf::glyphs(sf::TEXT22, rect(vx, r.y, ST_PLUS_X - 4 - vx, r.h), val, accent_text_colour(), M_TILE, 8, 0);
     }
     for (d, x, t) in [(-1, ST_MINUS_X, "-"), (1, ST_PLUS_X, "+")] {
         let bg = match only {
@@ -3959,7 +3982,7 @@ fn st_stepper(i: usize, id: u8, val: &str, only: Option<RowPress>) {
         };
         let k = rect(x, r.y + 4, ST_KEY_W, r.h - 8);
         sf::rbox(k, 4, bg, M_TILE);
-        sf::glyphs(sf::TEXT22, k, t, STATUS_FG, bg, 8, 0);
+        sf::glyphs(sf::TEXT22, k, t, accent_ink(), bg, 8, 0);
     }
 }
 
@@ -4029,8 +4052,8 @@ pub fn list_page(title: &str, names: &[&str], vals: &[&str]) {
     for (i, name) in names.iter().enumerate().take(SET_ROWS) {
         // Pressed: the keypads' pressed colour, the value white on it.
         let (bg, vfg) = match only {
-            None => (M_TILE, accent_colour()),
-            Some(p) if p.row as usize == i && p.part == 0 => if p.on { (accent_colour(), STATUS_FG) } else { (M_TILE, accent_colour()) },
+            None => (M_TILE, accent_text_colour()),
+            Some(p) if p.row as usize == i && p.part == 0 => if p.on { (accent_colour(), accent_ink()) } else { (M_TILE, accent_text_colour()) },
             Some(_) => continue,
         };
         let r = set_row(i);
@@ -4070,7 +4093,7 @@ fn set_stepper(i: usize, val: &str, minus_x: i16) {
         return;
     }
     let vx = minus_x + STEP_KEY_W + 6;
-    sf::glyphs(sf::TEXT22, rect(vx, r.y, step_value_w(minus_x), r.h), val, accent_colour(), M_TILE, 8, 0);
+    sf::glyphs(sf::TEXT22, rect(vx, r.y, step_value_w(minus_x), r.h), val, accent_text_colour(), M_TILE, 8, 0);
 }
 
 /// Width of a stepper's value box between the "-" key at `minus_x` and "+".
@@ -4238,6 +4261,6 @@ pub fn device_page(lines: &[(&str, &str)]) {
         let y = 48 + i as i16 * 34;
         sf::rbox(rect(8, y, 464, 30), 6, M_TILE, M_BG);
         sf::glyphs(sf::TEXT22, rect(20, y, 180, 30), label, STATUS_FG, M_TILE, 1, 0);
-        sf::glyphs(sf::TEXT22, rect(200, y, DEVICE_VALUE_W, 30), value, accent_colour(), M_TILE, 1, 0);
+        sf::glyphs(sf::TEXT22, rect(200, y, DEVICE_VALUE_W, 30), value, accent_text_colour(), M_TILE, 1, 0);
     }
 }

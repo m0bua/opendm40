@@ -115,9 +115,10 @@ pub fn c_ch2_ink() -> Color {
 pub const C_LOW: Color = crate::ui::VALUE_LOW;
 /// Palette 0x0806c730: red orange yellow green blue purple brown pink gold.
 /// opendm40 adds cyan (owner 2026-11-03) as the tenth: every channel's
-/// choice (CH1, MATH, CH2). The GEN trace is cyan too.
+/// choice (CH1, MATH, CH2). Orange matches the DMM's large reading; the GEN
+/// trace is cyan too.
 pub const NPAL: usize = 10;
-pub const PALETTE: [Color; NPAL] = [0xf800, 0xfd20, 0xffe0, 0x0400, 0x001f, 0x8010, 0xa145, 0xfe19, 0xfea0, 0x07ff];
+pub const PALETTE: [Color; NPAL] = [0xf800, crate::ui::VALUE, 0xffe0, 0x0400, 0x001f, 0x8010, 0xa145, 0xfe19, 0xfea0, 0x07ff];
 pub const COLOUR_NAMES: [&str; NPAL] = ["red", "orange", "yellow", "green", "blue", "purple", "brown", "pink", "gold", "cyan"];
 /// CH2's chooser has the extra default magenta entry before the CH1 palette.
 const CH2_COLOURS: [Color; NPAL + 1] = [C_CH2_DEFAULT, PALETTE[0], PALETTE[1], PALETTE[2], PALETTE[3], PALETTE[4], PALETTE[5], PALETTE[6], PALETTE[7], PALETTE[8], PALETTE[9]];
@@ -1019,6 +1020,23 @@ pub fn fmt_hz(out: &mut Buf, hz: f32) {
     let dec = if x < 9.995 { 2 } else if x < 99.95 { 1 } else { 0 };
     let mut t = [0u8; 16];
     out.push(crate::dmm::format(&mut t, x * 1.000_001, dec)).push(p);
+}
+
+/// GEN control popup frequency: plain Hz below 1 kHz, then compact k / M.
+pub fn fmt_gen_freq(out: &mut Buf, hz: u32) {
+    if hz < 1_000 {
+        let mut t = [0u8; 16];
+        out.push(crate::dmm::format(&mut t, hz as f32, 0)).push("Hz");
+        return;
+    }
+    let (x, suffix, remainder) = if hz >= 995_000 {
+        (hz as f32 / 1_000_000.0, "MHz", hz % 1_000_000)
+    } else {
+        (hz as f32 / 1_000.0, "kHz", hz % 1_000)
+    };
+    let dec = if remainder != 0 && x < 9.95 { 1 } else { 0 };
+    let mut t = [0u8; 16];
+    out.push(crate::dmm::format(&mut t, x, dec)).push(suffix);
 }
 
 /// Sample rate as `fmt_hz` gives a frequency, "S/s" for "Hz": "50.0MS/s",
@@ -4211,11 +4229,11 @@ pub fn draw_channel(is_gen: bool, tab: u8, v: &PopVals) {
         rbox_text(rect(SX + 84, 162, 110, 27), pc, 8, C_BAR, C_POP_BG, sf::SC_F16, v.gen_wave.name(), C_WHITE);
         fill_text(rect(SX + 84, 191, 110, 18), pc, C_POP_BG, sf::SC_F16, rect(SX + 84, 191, 110, 18), "Frequency", C_FILL, 1, 0);
         rbox_text(rect(SX + 84, 210, 28, 26), pc, 6, C_BAR, C_POP_BG, sf::SC_F16, "-", C_WHITE);
-        fill_text(rect(SX + 113, 210, 52, 26), pc, C_POP_BG, sf::SC_F16, rect(SX + 113, 210, 52, 26), v.gen_freq.as_str(), C_FILL, 1, 0);
+        fill_text(rect(SX + 113, 210, 52, 26), pc, C_POP_BG, sf::SC_F16, rect(SX + 113, 210, 52, 26), v.gen_freq.as_str(), C_FILL, 8, 0);
         rbox_text(rect(SX + 166, 210, 28, 26), pc, 6, C_BAR, C_POP_BG, sf::SC_F16, "+", C_WHITE);
         fill_text(rect(SX + 84, 238, 110, 18), pc, C_POP_BG, sf::SC_F16, rect(SX + 84, 238, 110, 18), "Vpp", C_FILL, 1, 0);
         rbox_text(rect(SX + 84, 257, 28, 26), pc, 6, C_BAR, C_POP_BG, sf::SC_F16, "-", C_WHITE);
-        fill_text(rect(SX + 113, 257, 52, 26), pc, C_POP_BG, sf::SC_F16, rect(SX + 113, 257, 52, 26), v.gen_amp.as_str(), C_FILL, 1, 0);
+        fill_text(rect(SX + 113, 257, 52, 26), pc, C_POP_BG, sf::SC_F16, rect(SX + 113, 257, 52, 26), v.gen_amp.as_str(), C_FILL, 8, 0);
         rbox_text(rect(SX + 166, 257, 28, 26), pc, 6, C_BAR, C_POP_BG, sf::SC_F16, "+", C_WHITE);
     } else {
         fill_text(rect(SX + 84, 59, 110, 18), pc, C_POP_BG, sf::SC_F16, rect(SX + 84, 59, 110, 18), "DMM channel", C_FILL, 1, 0);
