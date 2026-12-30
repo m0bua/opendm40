@@ -1066,10 +1066,6 @@ fn run(mut clk: Clock, app: &'static mut app::App) -> ! {
             prof::enter(prof::BT);
             // Module power (PC0) follows the BT setting.
             bt.power(app.bt_on);
-            // The BT module AT init blocks; not while the logger samples.
-            if app.bt_on && !busy {
-                bt.init_module(&mut clk, app.dmm.model());
-            }
             if let Some(f) = bt.poll() {
                 if app.bt_on {
                     app.note_host_activity(now); // H1
@@ -1125,6 +1121,13 @@ fn run(mut clk: Clock, app: &'static mut app::App) -> ! {
             // The beeper indicator follows the comparator read just now.
             app.beep_ind(now, can_draw, !busy);
             prof::exit(prof::DMM);
+            // The BT module AT init can block for ~150 ms. Let the DMM take
+            // its first available conversion before configuring the module.
+            if app.bt_on && !busy {
+                prof::enter(prof::BT);
+                bt.init_module(&mut clk, app.dmm.model());
+                prof::exit(prof::BT);
+            }
             mark(5, &mut ts);
         }
         // Nothing that is polled at once: the scope's capture, a stream or a

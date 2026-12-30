@@ -860,6 +860,9 @@ impl App {
             // case its settings are what crashes.)
             a.restore(&rec, from_bkp && crate::persist::same_session() && crate::boot::crashes() < 3, clk);
         }
+        // Draw the selected function's unit and dimmed value immediately on
+        // the first DMM frame; the first settled conversion can arrive later.
+        a.prov = a.dmm.placeholder();
         backlight(a.backlight);
         let g = a.gen.s;
         a.gen.apply(gen::Settings { on: false, ..g });

@@ -3218,7 +3218,11 @@ impl Dmm {
         self.avg_n = 0;
         // With the NTC: no sensor read (the NTC serves the status bar and
         // the correction).
-        if (self.ts_ph != 0 || (now >= self.ts_due && (self.bar_t || self.tc_on) && self.ntc(now).is_none())) && self.ts_step(now) {
+        // The internal temperature read temporarily repurposes AD1 for three
+        // phases. On boot, wait for the first real DMM reading before starting
+        // that background work, otherwise the large readout stays at dashes
+        // for the full temperature cycle (~2.1 s).
+        if (self.ts_ph != 0 || (self.seq != 0 && now >= self.ts_due && (self.bar_t || self.tc_on) && self.ntc(now).is_none())) && self.ts_step(now) {
             return None;
         }
         if cmp {
