@@ -314,6 +314,9 @@ impl App {
             hires: self.sp.hires,
             decay: self.sp.decay,
             ctr: self.scope.fcnt.want,
+            auto_trigger: self.sp.auto_trigger,
+            auto_voltage: self.sp.auto_voltage,
+            auto_time: self.sp.auto_time,
             bright: self.sp.bright,
             grid: self.sp.grid,
             rising: s.rising,
@@ -808,6 +811,18 @@ impl App {
                 // (scope.rs `hw`); fcnt_poll starts the counter after it.
                 self.scope.fcnt.want = on;
                 self.scope_set(st, now);
+                self.sp_settings_changed();
+            }
+            su::MfHit::AutoTrigger(on) => {
+                self.sp.auto_trigger = on;
+                self.sp_settings_changed();
+            }
+            su::MfHit::AutoVoltage(on) => {
+                self.sp.auto_voltage = on;
+                self.sp_settings_changed();
+            }
+            su::MfHit::AutoTime(on) => {
+                self.sp.auto_time = on;
                 self.sp_settings_changed();
             }
             su::MfHit::PCond(c) => {

@@ -402,6 +402,11 @@ pub(super) struct Sp {
     pub bright: u8,
     pub grid: u8,
     pub persist: u8,
+    /// MF > Trigger: independent automatic trigger level, V/div / vertical
+    /// position, and time/div controls. The three can be combined.
+    pub auto_trigger: bool,
+    pub auto_voltage: bool,
+    pub auto_time: bool,
     pub autoset: Option<Autoset>,
     /// Drag in progress with the acquisition held (no polling).
     frozen: bool,
@@ -503,6 +508,9 @@ impl Sp {
             bright: 100,
             grid: 50,
             persist: 0,
+            auto_trigger: false,
+            auto_voltage: false,
+            auto_time: false,
             autoset: None,
             frozen: false,
             popup: su::Popup::None,

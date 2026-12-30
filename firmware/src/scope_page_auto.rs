@@ -6,6 +6,106 @@ use super::*;
 impl App {
     // ------------------------------------------------------------ AUTO-set
 
+    /// Independent continuous controls from MF > Trigger. Measurements are
+    /// refreshed at 300 ms intervals by `scope_poll`, so this only applies a
+    /// new scope configuration when an automatic setting actually needs to
+    /// move.
+    #[inline(never)]
+    pub(crate) fn sp_auto_step(&mut self, f: &scope::Frame, now: u64) -> bool {
+        let (auto_trigger, auto_voltage, auto_time) = (
+            self.sp.auto_trigger,
+            self.sp.auto_voltage,
+            self.sp.auto_time,
+        );
+        if (!auto_trigger && !auto_voltage && !auto_time)
+            || !self.scope.s.run
+            || self.scope.wave_on()
+            || f.data.is_empty()
+        {
+            return false;
+        }
+
+        let mut st = self.scope.s;
+        let (lo, hi) = f.data.min_max(0, f.data.len());
+        let (vmin, vmax) = (self.meas_res.v[13], self.meas_res.v[12]);
+        if !vmin.is_finite() || !vmax.is_finite() { return false; }
+        let (swing, mid) = (vmax - vmin, (vmax + vmin) * 0.5);
+        let mut changed = false;
+
+        if auto_voltage {
+            let div = scope::VDIV[st.range] * st.probe;
+            // Keep the current vertical position. Choose a range from the
+            // signal's excursion around that screen centre, not just its
+            // peak-to-peak noise (a DC input has almost no useful Vpp).
+            let screen_center = 4.0 * div * st.pos as f32 / 141.0;
+            let excursion = (vmax - screen_center).abs().max((vmin - screen_center).abs());
+            if (lo <= 1 || hi >= 1022 || excursion > 3.6 * div) && st.range + 1 < scope::VDIV.len() {
+                st.range += 1;
+                changed = true;
+            } else if excursion < 1.2 * div && st.range > 0 {
+                st.range -= 1;
+                changed = true;
+            }
+        }
+
+        if auto_time {
+            let freq = self.meas_res.v[0];
+            if freq.is_finite() && freq > 0.0 {
+                let period = 1.0 / freq;
+                let cycles = 10.0 * scope::SDIV[st.tb] * freq;
+                // Keep about 2.5 cycles on screen; 1.5..4 cycles is a
+                // hysteresis band so noisy measurements do not step time/div.
+                if cycles < 1.5 || cycles > 4.0 {
+                    let tb = tb_for(period);
+                    if tb != st.tb {
+                        st.tb = tb;
+                        changed = true;
+                    }
+                }
+            } else if swing > 0.1 * scope::VDIV[st.range] * st.probe {
+                // At a very tight timebase the frame can show only part of
+                // a cycle, so Freq is NaN. If there is still real movement
+                // on screen, back off one timebase step per measurement
+                // until a period is visible again.
+                let max_tb = if self.scope.roll { scope::TB_MAX } else { scope::TB_YT_MAX };
+                if st.tb < max_tb {
+                    st.tb += 1;
+                    changed = true;
+                }
+            }
+        }
+
+        if auto_trigger {
+            let trigger_level = match st.tsrc {
+                scope::TSRC_CH1 => mid,
+                scope::TSRC_CH2 => {
+                    let (lo, hi) = (self.meas_res2.v[13], self.meas_res2.v[12]);
+                    if lo.is_finite() && hi.is_finite() { (hi + lo) * 0.5 } else { f32::NAN }
+                }
+                _ => f32::NAN,
+            };
+            if trigger_level.is_finite() {
+                let row = if st.tsrc == scope::TSRC_CH2 {
+                    let div = crate::scope_ch2::store().scale().vdiv;
+                    (140.0 + self.ch2.pos as f32 - 141.0 * trigger_level / (4.0 * div)) as i32
+                } else {
+                    let div = scope::VDIV[st.range] * st.probe;
+                    (140.0 + st.pos as f32 - 141.0 * trigger_level / (4.0 * div)) as i32
+                };
+                let row = row.clamp(10, 270);
+                if (row - st.trig_row).abs() >= 3 {
+                    st.trig_row = row;
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            self.scope_set(st, now);
+        }
+        changed
+    }
+
     /// AUTO-set (stock mode 4, scope_gen_ui_v2_6.h sec. 4), phase 1: 5 us/div,
     /// position 0, V/div 10 V, 1 V, 100 mV, 10 mV until a record with a swing
     /// (30 % / 70 % levels more than 19 codes apart) is seen; each candidate
@@ -380,6 +480,10 @@ impl App {
             << 24;
         // [5] bit 27: Trigger > Counter.
         p[5] |= (self.scope.fcnt.want as u32) << 27;
+        // [5] bits 28..30: Trigger > Auto trigger / voltage / time.
+        p[5] |= (self.sp.auto_trigger as u32) << 28
+            | (self.sp.auto_voltage as u32) << 29
+            | (self.sp.auto_time as u32) << 30;
         // [6]: Settings > Display > Accent index; [7]: encoding marker for
         // migration from the previous XOR-blue-default encoding.
         p[6] = ui::accent_index() as u32;
@@ -446,6 +550,9 @@ impl App {
             self.sp.persist = 4 + (self.sp.persist & 1);
         }
         self.scope.fcnt.want = p[5] >> 27 & 1 != 0;
+        self.sp.auto_trigger = p[5] >> 28 & 1 != 0;
+        self.sp.auto_voltage = p[5] >> 29 & 1 != 0;
+        self.sp.auto_time = p[5] >> 30 & 1 != 0;
         self.ch2.pos = (p[5] as u16 as i16).clamp(-392, 392);
         self.scope.ch2_pos = self.ch2.pos;
         self.scope.ch2_on = self.ch2.on;

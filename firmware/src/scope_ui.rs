@@ -3533,6 +3533,10 @@ pub struct PopVals {
     pub decay: u8,
     /// Trigger > Counter (fcnt.rs).
     pub ctr: bool,
+    /// MF > Trigger: independent automatic trigger, voltage and time controls.
+    pub auto_trigger: bool,
+    pub auto_voltage: bool,
+    pub auto_time: bool,
     /// 0 OFF 1 MIN 2 1S 3 INF.
     pub persist: u8,
     pub bright: u8,
@@ -3648,6 +3652,13 @@ fn rbox_text(r: Rect, clip: Rect, radius: i16, fill: Color, outside: Color, font
         }
         if in_rbox(r, radius, 0x0f, x, y) { (fill, tag(1, 0)) } else { (outside, 0) }
     });
+}
+
+/// Rectangular one-pixel outline used by the independent X / Y / Auto buttons.
+fn outlined_button(r: Rect, clip: Rect, text: &str, fill: Color, fg: Color) {
+    fill_c(r, clip, C_BAR);
+    let inner = rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+    fill_text_on(inner, clip, fill, C_BAR, sf::SC_F16, inner, text, fg, 8, 0);
 }
 
 /// Option list FUN_08026cc8: frame fill, items 1 px inset at x = 1 + i *
@@ -3864,14 +3875,8 @@ pub fn draw_mf(tab: u8, v: &PopVals) {
             for (i, label) in ["X", "Y"].iter().enumerate() {
                 let r = rect(CURSOR_BUTTON.x + i as i16 * 48, CURSOR_BUTTON.y, 44, CURSOR_BUTTON.h);
                 let active = v.cursor & (1 << i) != 0;
-                let bg = if active {
-                    crate::ui::accent_colour()
-                } else {
-                    C_POP_BG
-                };
-                fill_c(r, pc, C_BAR);
-                let inner = rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
-                fill_text_on(inner, pc, bg, C_BAR, sf::SC_F16, inner, label, C_WHITE, 8, 0);
+                let bg = if active { crate::ui::accent_colour() } else { C_POP_BG };
+                outlined_button(r, pc, label, bg, if active { C_WHITE } else { C_FILL });
             }
             // DMM V/div remains adjustable from Display.
             fill_c(rect(14, 211, 399, 49), pc, C_POP_BG);
@@ -3893,10 +3898,21 @@ pub fn draw_mf(tab: u8, v: &PopVals) {
             option_list(TT_LIST, pc, &crate::trigsoft::TYPE_NAMES, 60, v.ttype.min(2) as usize);
             fill_text(CT_LABEL, pc, C_POP_BG, sf::SC_F16, CT_LABEL, "Counter:", C_FILL, 1, 0);
             option_list(CT_LIST, pc, &["Off", "On"], 60, v.ctr as usize);
-            // Source and trigger-specific settings share the lower two-column area.
-            fill_c(rect(14, 186, 399, 100), pc, C_POP_BG);
+            // Source and independent automatic controls share this row below
+            // Type / Counter: Source on the left, Auto on the right.
+            fill_c(rect(14, 162, 399, 124), pc, C_POP_BG);
             fill_text(TS_LABEL, pc, C_POP_BG, sf::SC_F16, TS_LABEL, "Source:", C_FILL, 1, 0);
             option_list(TS_LIST, pc, &crate::scope::TSRC_NAMES, 60, v.tsrc.min(2) as usize);
+            fill_text(AUTO_LABEL, pc, C_POP_BG, sf::SC_F16, AUTO_LABEL, "Auto:", C_FILL, 1, 0);
+            for (r, label, active) in [
+                (AUTO_TRIG, "trig", v.auto_trigger),
+                (AUTO_VOLT, "volt", v.auto_voltage),
+                (AUTO_TIME, "time", v.auto_time),
+            ] {
+                let bg = if active { crate::ui::accent_colour() } else { C_POP_BG };
+                outlined_button(r, pc, label, bg, if active { C_WHITE } else { C_FILL });
+            }
+            // Trigger-specific settings occupy the lower right column.
             match v.ttype {
                 crate::trigsoft::PULSE => {
                     fill_text(TP_LABEL, pc, C_POP_BG, sf::SC_F16, TP_LABEL, "Width:", C_FILL, 1, 0);
@@ -3949,6 +3965,11 @@ pub const SN_PLUS: Rect = rect(378, 78, 28, 30);
 /// Trigger > Counter (opendm40): off / on and what it counts.
 pub const CT_LABEL: Rect = rect(214, 116, 180, 20);
 pub const CT_LIST: Rect = rect(214, 136, 120, 24);
+/// Trigger tab's independent automatic controls, below Counter.
+pub const AUTO_LABEL: Rect = rect(214, 162, 180, 18);
+pub const AUTO_TRIG: Rect = rect(214, 180, 56, 24);
+pub const AUTO_VOLT: Rect = rect(274, 180, 56, 24);
+pub const AUTO_TIME: Rect = rect(334, 180, 56, 24);
 // Trigger tab rows (opendm40, UF-13).
 pub const TT_LABEL: Rect = rect(24, 116, 180, 20);
 pub const TT_LIST: Rect = rect(24, 136, 180, 24);
@@ -3959,8 +3980,8 @@ pub const TP_VALUE: Rect = rect(254, 236, 104, 18);
 pub const TP_PLUS: Rect = rect(362, 236, 36, 18);
 pub const TR_HINT: Rect = rect(214, 236, 189, 18);
 // Trigger source row, Display tab GEN trace row (opendm40).
-pub const TS_LABEL: Rect = rect(24, 188, 180, 20);
-pub const TS_LIST: Rect = rect(24, 208, 180, 24);
+pub const TS_LABEL: Rect = rect(24, 162, 180, 18);
+pub const TS_LIST: Rect = rect(24, 180, 180, 24);
 pub const TS_NOTE: Rect = rect(214, 208, 189, 24);
 pub const GT_LABEL: Rect = rect(24, 163, 180, 20);
 /// Display > Decay - / value / + (DPO / HOT), right of "Persist:".
@@ -4033,6 +4054,10 @@ pub enum MfHit {
     Trace(u8),
     /// Trigger > Counter off / on (opendm40).
     Ctr(bool),
+    /// Trigger > automatic level / voltage / time controls.
+    AutoTrigger(bool),
+    AutoVoltage(bool),
+    AutoTime(bool),
     /// The DMM CH2 V/div step (true = up).
     Ch2Step(bool),
     PriScr,
@@ -4121,6 +4146,12 @@ pub fn mf_hit(tab: u8, v: &PopVals, x: i16, y: i16) -> MfHit {
                 MfHit::Mode(i)
             } else if let Some(i) = option_hit(TT_LIST, 3, 60, x, y) {
                 MfHit::TType(i)
+            } else if near(AUTO_TRIG) {
+                MfHit::AutoTrigger(!v.auto_trigger)
+            } else if near(AUTO_VOLT) {
+                MfHit::AutoVoltage(!v.auto_voltage)
+            } else if near(AUTO_TIME) {
+                MfHit::AutoTime(!v.auto_time)
             } else if let Some(i) = option_hit(TS_LIST, 3, 60, x, y) {
                 MfHit::TSrc(i)
             } else if let Some(i) = option_hit(CT_LIST, 2, 60, x, y) {

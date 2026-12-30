@@ -1949,7 +1949,11 @@ impl App {
                 let t1 = cyc();
                 crate::prof::enter(crate::prof::MEAS);
                 self.meas_res = crate::scope_meas::compute(&f.data, f.fs as f32, &self.scope, self.sp.hires);
-                self.meas_res2 = if self.meas_ch2_wanted() { self.ch2_meas(&f) } else { crate::scope_meas::Results::NONE };
+                self.meas_res2 = if self.meas_ch2_wanted() || (self.sp.auto_trigger && self.scope.s.tsrc == scope::TSRC_CH2) {
+                    self.ch2_meas(&f)
+                } else {
+                    crate::scope_meas::Results::NONE
+                };
                 self.meas_inter(&f);
                 self.sp_stat_push();
                 self.cursor_values();
@@ -1957,6 +1961,9 @@ impl App {
                 self.prof[1] = self.prof[1].max(cyc().wrapping_sub(t1) / 200);
                 let r = &self.meas_res.v;
                 self.meas = [r[10], r[19], r[11], r[0]];
+                if self.sp_auto_step(&f, now) {
+                    return;
+                }
             }
             if !can_draw || self.redraw {
                 // A one-shot capture (SINGle, DIGitize) that ended with this
