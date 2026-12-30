@@ -1185,7 +1185,7 @@ impl Scope {
             // on with `one_shot` until that frame (poll_src). A second STOP
             // meanwhile freezes what is in (`freeze`). Roll and the wave
             // view freeze at once (their rings are linearised).
-            if self.s.run && !s.run && !self.roll_ok() && !self.wave && !self.stop_req {
+            if self.s.run && !s.run && !self.roll_ok() && !self.wave && !self.stop_req && self.status != 0 {
                 s.run = true;
                 self.one_shot = true;
                 self.stop_req = true;
@@ -1203,9 +1203,9 @@ impl Scope {
         if s.mode != self.s.mode || (s.run && !self.s.run) || (self.status == 3 && !rolls(&s)) {
             self.set_status(0);
         }
-        // A STOP that reaches here (roll, the wave view, a second STOP while
-        // the capture of the first is pending) freezes what is on screen;
-        // any other change just aborts the acquisition in flight (it
+        // A STOP that reaches here (WAIT, roll, the wave view, or a second
+        // STOP while the capture of the first is pending) freezes what is on
+        // screen; any other change just aborts the acquisition in flight (it
         // restarts in poll()). The first STOP's capture (`stop_req` above)
         // is what release/0.4.0's deferred STOP (PR #219) does there.
         let redraw = if self.s.run && !s.run {
@@ -1464,6 +1464,12 @@ impl Scope {
         self.zoom_pending = true;
     }
 
+    /// `scope_set` preserves the visible WAIT cache instead of re-rendering
+    /// an unrelated, untriggered record from the acquisition ring.
+    pub fn cancel_zoom_pending(&mut self) {
+        self.zoom_pending = false;
+    }
+
     /// The stored record (10-bit codes, oldest first), empty without one.
     /// Every frame `poll` returns is a window of it (or, zoomed out past
     /// it, the whole of it), valid until the next acquisition starts (the
@@ -1473,6 +1479,18 @@ impl Scope {
             return Codes::EMPTY;
         }
         self.rec_view()
+    }
+
+    /// The running capture uses the short comparator ring. Its tail is safe
+    /// for the WAIT viewer's compact history while this is true.
+    pub fn wait_history_ok(&self) -> bool {
+        self.s.run
+            && (SHORT_RING.load(core::sync::atomic::Ordering::Relaxed) != 0 || rg().fast)
+            && !self.long_rec()
+            && !self.one_shot
+            && !self.stop_req
+            && !self.dpo_eff()
+            && !self.wave
     }
 
     /// Stopped: centre the stored record on its trigger point (UF-09
@@ -1554,11 +1572,15 @@ impl Scope {
             self.dpo_claim(at);
         }
         let top = if on { at } else { room };
-        let fast = long && !pk && fs <= scope_fast::FAST_FS && scope_fast::usable();
+        // Keep a larger continuous trigger record at 100 us/div, within CAP
+        // so the WAIT snapshot in XTRA stays separate from the packed ring.
+        let wait_fast = !long && !on && !self.ch2_on && self.s.mode == TrigMode::Normal
+            && self.s.ttype == 0 && self.s.tsrc == TSRC_CH1 && fs == scope_fast::FAST_FS;
+        let fast = (long || wait_fast) && !pk && fs <= scope_fast::FAST_FS && scope_fast::usable();
         let top = if pk {
             top.min(CAP)
         } else if fast {
-            top
+            if wait_fast { top.min(CAP) } else { top }
         } else if long {
             // The DMA counts to 65 535: the stock's record.
             top.min(65_520)

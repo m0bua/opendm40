@@ -298,8 +298,14 @@ impl Scope {
             crate::cring::reset(self.long_rec());
         }
         // Linear: Single / DIGitize take the record rec_split waits for.
+        self.rec = self.screen;
         let (p, q) = self.rec_split();
         self.rec = lin_len(fs).max(p + q);
+        if fast && !long {
+            // Leave a wider guard at the packed ring's newest end: WAIT
+            // showed a repeatable narrow spike on the final stored edge.
+            self.rec = self.cap().saturating_sub(4096).max(p + q);
+        }
         let buf = recmem::at(if pk { stg0() } else { 0 }) as u32;
         let k_lin = crate::dlog::scope_stale_head(fs);
         unsafe {
@@ -369,11 +375,13 @@ impl Scope {
             // it is written (stream_poll).
             let stream = !self.rolling && !hw && !soft && fs <= STREAM_FS;
             // A running comparator record: a ring of the screen, the search
-            // window and slack for a late edge (`SHORT_RING`).
+            // window and slack for a late edge (`SHORT_RING`). Keep up to two
+            // screens in the stored record so the WAIT viewer can pan beyond
+            // the visible frame; CAP limits the slowest timebases naturally.
             if hw && !pk && !self.long_rec() && !self.one_shot && !self.stop_req && !self.dpo_eff() {
-                let n = self.screen + WIN + 64;
+                let n = self.screen.saturating_mul(2).saturating_add(WIN + 64).min(capn().saturating_sub(1028));
                 let r = (n + 1024 + 3) & !3;
-                if r < capn() && !fast {
+                if n >= self.screen + WIN + 64 && r < capn() && !fast {
                     SHORT_RING.store(r, core::sync::atomic::Ordering::Relaxed);
                     self.rec = n;
                 }
@@ -502,8 +510,12 @@ impl Scope {
     /// Screen samples left / right of the trigger point (hpos column).
     #[inline(never)] // size
     pub(super) fn hw_split(&self) -> (usize, usize) {
-        let pre = self.screen * self.s.hpos.clamp(0, COLS as i32) as usize / COLS;
-        (pre, self.screen - pre)
+        // A short running ring keeps two screens for WAIT browsing. Place
+        // the trigger at the same column in that larger record, while the
+        // frame renderer still extracts only one screen around the trigger.
+        let len = if Self::short() || (rg().fast && !self.long_rec() && !self.stop_req) { self.rec } else { self.screen };
+        let pre = len * self.s.hpos.clamp(0, COLS as i32) as usize / COLS;
+        (pre, len - pre)
     }
 
     /// Comparator record: post-trigger samples, counted in hardware from the
@@ -623,7 +635,7 @@ impl Scope {
                     self.hw.note_miss();
                 }
                 let start = match found {
-                    Some(t) => t - pre,
+                    Some(t) => t - self.screen * self.s.hpos.clamp(0, COLS as i32) as usize / COLS,
                     // Auto: the newest screen, untriggered (stock TIM5 UIF
                     // "record done without trigger").
                     None if self.untrig_ok() => len - self.screen,
@@ -633,7 +645,7 @@ impl Scope {
                     }
                 };
                 self.stored_trig = found;
-                self.stored_anchor = start + pre;
+                self.stored_anchor = start + self.screen * self.s.hpos.clamp(0, COLS as i32) as usize / COLS;
                 self.emit(start, found)
             }
             Status::Done => {
@@ -677,7 +689,8 @@ impl Scope {
                 };
                 self.stored_trig = found;
                 self.stored_anchor = t;
-                self.emit(t - pre, found)
+                let screen_pre = self.screen * self.s.hpos.clamp(0, COLS as i32) as usize / COLS;
+                self.emit(t - screen_pre, found)
             }
         }
     }

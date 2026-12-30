@@ -161,6 +161,9 @@ impl App {
                 let item = if self.sp.last_h { self.sp.sel_h } else { self.sp.sel_v };
                 let s = self.scope.s;
                 self.sp.hpos_rem = 0;
+                if matches!(axis, Some(Axis::H)) && item == 0 && s.run && self.scope.status == 0 {
+                    self.sp.wait_cache = true;
+                }
                 self.sp.touch = Some(Touch {
                     p0: p,
                     last: p,
@@ -347,13 +350,18 @@ impl App {
                 let m = self.sp_model(now);
                 t.item = su::drag_item(&m, h, self.sp.sel_v).1;
                 t.axis = Some(if h { Axis::H } else { Axis::V });
+                if h && t.item == 0 && self.scope.s.run && self.scope.status == 0 {
+                    self.sp.wait_cache = true;
+                }
             }
             t.moving = true;
             // Hold the acquisition from the first move: no frame (paint,
             // measurements) between the finger and the marker (owner
             // 2026-10-25: the level drag lagged). The release applies /
             // refreshes as for any drag.
-            self.sp.frozen = true;
+            // WAIT pans use the SRAM record history and keep the scope
+            // polling so the trace continues to advance under the finger.
+            self.sp.frozen = !(self.sp.wait_cache && t.axis == Some(Axis::H) && t.item == 0);
         }
         // In graph columns (the wide graph: screen px over 1.23 columns).
         let (mut dx, mut dy) = (su::lcol(p.x as i16) as i32 - su::lcol(t.applied.x as i16) as i32, p.y as i32 - t.applied.y as i32);
@@ -463,13 +471,13 @@ impl App {
                     return; // roll: the trigger items are not draggable
                 }
                 self.sp_code(2);
-                if !self.scope.s.run {
-                    // Stopped: pan the stored record (applied on release).
+                if !self.scope.s.run || self.sp.wait_cache {
+                    // Stopped / WAIT cache: pan the held trace (applied on release).
                     if let Some(mut t) = self.sp.touch {
-                        if t.anchor.is_some() {
+                        if self.sp.wait_cache || t.anchor.is_some() {
                             t.pan += dx;
                             self.sp.touch = Some(t);
-                            self.sp.frozen = true;
+                            if !self.sp.wait_cache { self.sp.frozen = true; }
                             self.sp_render();
                         }
                     }
@@ -540,19 +548,28 @@ impl App {
             let v = matches!(t.code, 1 | 3 | 5 | 6 | 8 | 15 | 16) as u8;
             self.gest_log[i] = (t.code, v, t.travel.clamp(-999, 999) as i16, now.saturating_sub(t.t0).min(9999) as u16);
         }
-        if self.sp.frozen {
+        if self.sp.frozen || (self.sp.wait_cache && t.moving && t.axis == Some(Axis::H) && t.item == 0) {
             self.sp.frozen = false;
             let s = self.scope.s;
-            if !s.run && t.pan != 0 {
+            if self.sp.wait_cache && t.pan != 0 {
+                self.sp.wait_pan += su::eng_dx(t.pan);
+            } else if !s.run && t.pan != 0 {
                 if let Some(a) = t.anchor {
                     self.scope.pan_from(a, su::eng_dx(t.pan));
                 }
             }
             if s.pos != t.snap.pos || s.trig_row != t.snap.trig_row || s.hpos != t.snap.hpos || s.runt_row != t.snap.runt_row {
                 self.scope.apply(s, now);
+                if self.sp.wait_cache {
+                    self.scope.cancel_zoom_pending();
+                    self.sp_render();
+                }
                 self.sp_settings_changed();
-            } else {
+            } else if !self.sp.wait_cache {
                 self.scope.refresh();
+            }
+            if self.sp.wait_cache && t.pan != 0 {
+                self.sp_render();
             }
             return;
         }
@@ -618,6 +635,9 @@ impl App {
         st.runt_row -= st.pos;
         st.pos = 0;
         st.hpos = 200;
+        if self.sp.wait_cache {
+            self.sp.wait_pan = 200 - super::cache_hpos();
+        }
         self.scope.centre_stored();
         self.beep(now, 60);
         self.sp.guide_until = now + GUIDE_MS;
@@ -781,12 +801,19 @@ impl App {
         if let Some(t) = self.sp.touch.take() {
             if held {
                 let s = self.scope.s;
-                if !s.run && t.pan != 0 {
+                if self.sp.wait_cache && t.pan != 0 {
+                    self.sp.wait_pan += su::eng_dx(t.pan);
+                    self.sp_render();
+                } else if !s.run && t.pan != 0 {
                     if let Some(a) = t.anchor {
                         self.scope.pan_from(a, su::eng_dx(t.pan));
                     }
                 }
                 self.scope.apply(s, now);
+                if self.sp.wait_cache {
+                    self.scope.cancel_zoom_pending();
+                    self.sp_render();
+                }
                 self.sp_settings_changed();
             }
         } else if held {

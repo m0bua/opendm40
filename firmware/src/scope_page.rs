@@ -95,6 +95,14 @@ const FLASH_MS: u64 = 150;
 const INTRO_ENTRIES: u8 = 3;
 /// Persistence (Display tab: OFF, MIN, 1S, INF): layer period (ms).
 const PERSIST_MS: [u64; 4] = [0, 40, 500, u64::MAX];
+/// Compact min/max history held in the unused half of recmem::XTRA.
+const WAIT_HIST_COLS: usize = 1024;
+
+fn wait_hist() -> &'static mut [(i16, i16); WAIT_HIST_COLS] {
+    // SAFETY: this slice occupies the first 4096 bytes of XTRA. No other
+    // feature uses XTRA while a short comparator record is active.
+    unsafe { &mut *(crate::recmem::at(crate::recmem::CAP) as *mut [(i16, i16); WAIT_HIST_COLS]) }
+}
 
 /// A touch on the scope page's drag area.
 #[derive(Clone, Copy)]
@@ -225,6 +233,8 @@ pub(super) fn cache_seg() -> &'static [(i16, i16); scope::COLS] {
 fn cache() -> &'static mut Cache {
     unsafe { &mut *core::ptr::addr_of_mut!(CACHE) }
 }
+
+pub(super) fn cache_hpos() -> i32 { cache().hpos }
 
 /// Set the page buffers up in place (their statics are not loaded on the
 /// device): the frame cache here, the graph in scope_ui.
@@ -368,6 +378,13 @@ pub(super) struct Sp {
     /// A touch that began on the panel / the wide graph's right edge: its
     /// touch-down x (the panel's own swipe, by the drag's travel).
     edge_x0: Option<u16>,
+    /// WAIT / WAIT -> STOP: pan and zoom the still-visible graph cache instead
+    /// of replacing it with an untriggered record from the acquisition ring.
+    pub(super) wait_cache: bool,
+    pub(super) wait_pan: i32,
+    pub(super) wait_hist_valid: bool,
+    wait_hist_anchor: i32,
+    wait_hist_screen: i32,
     /// REF (scope_ref.rs): a request waiting for the stopped record (1;
     /// 2: the scope ran, runs again after the save), its record being
     /// saved, the run to resume then.
@@ -469,6 +486,11 @@ impl Sp {
             swipes: false,
             wide: false,
             edge_x0: None,
+            wait_cache: false,
+            wait_pan: 0,
+            wait_hist_valid: false,
+            wait_hist_anchor: 0,
+            wait_hist_screen: 0,
             meas_bref: false,
             ref_pend: 0,
             ref_saving: false,
@@ -629,6 +651,37 @@ fn preview_rows(c: &Cache, seg: &[(i16, i16); scope::COLS], cols: (i32, i32), d_
     (a.min(b).clamp(-30000, 30000) as i16, a.max(b).clamp(-30000, 30000) as i16)
 }
 
+/// Rows from the compact whole-record history used while the comparator is
+/// waiting. `wait_hist_anchor` is the trigger column's position in the bins.
+#[cfg_attr(target_os = "none", optimize(speed))]
+fn wait_history_rows(sp: &Sp, c: &Cache, j: i32, hpos: i32, kx: f32, d_pos: i32, ky: f32, zr: f32) -> (i16, i16) {
+    let (ja, jb) = if su::GW as usize == scope::COLS { (j as f32, (j + 1) as f32) }
+        else { (j as f32 * su::ENG_PER_COL, (j + 1) as f32 * su::ENG_PER_COL) };
+    let scale = sp.wait_hist_screen as f32 / scope::COLS as f32 / kx;
+    let a = sp.wait_hist_anchor as f32 + (ja - hpos as f32) * scale;
+    let b = sp.wait_hist_anchor as f32 + (jb - hpos as f32) * scale;
+    let fl = |v: f32| if v >= 0.0 || v == (v as i32) as f32 { v as i32 } else { v as i32 - 1 };
+    let lo_i = fl(a.min(b));
+    let hi_i = (-fl(-a.max(b))).max(lo_i + 1);
+    let from = lo_i.clamp(0, WAIT_HIST_COLS as i32) as usize;
+    let to = hi_i.clamp(0, WAIT_HIST_COLS as i32) as usize;
+    if from >= to { return su::EMPTY; }
+    let hist = wait_hist();
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+    for &(a, b) in &hist[from..to] {
+        if a <= b { lo = lo.min(a as i32); hi = hi.max(b as i32); }
+    }
+    if lo > hi { return su::EMPTY; }
+    let map = |r: i32| -> i32 {
+        if ky == 1.0 { r + d_pos } else {
+            let z0 = 140 + c.pos;
+            (zr + (r - z0) as f32 * ky) as i32
+        }
+    };
+    let (a, b) = (map(lo), map(hi));
+    (a.min(b).clamp(-30000, 30000) as i16, a.max(b).clamp(-30000, 30000) as i16)
+}
+
 impl App {
     /// The page model from the engine and the page state.
     pub(super) fn sp_model(&self, now: u64) -> Model {
@@ -648,6 +701,10 @@ impl App {
         let pressed = armed.or(if now < sp.step_until { Some(sp.step_side) } else { None });
         let mut tabs = su::tabs_of(sp.tap_mode, s.tb as u8, self.tb_top(), now < sp.tabs_until, pressed);
         let wave = self.scope.wave_on();
+        // The top trigger marker follows the displayed record while panning
+        // a stopped / WAIT cache; the live setting remains its fixed sample
+        // anchor and is not the marker's on-screen position during a pan.
+        let (_, _, view_hpos) = self.sp_view();
         if wave && s.tb <= scope::WAVE_TB_MIN {
             tabs &= !(su::TAB_SHOW_R | su::TAB_PRESS_R); // no faster wave timebase
         }
@@ -662,7 +719,7 @@ impl App {
             trig_v: if s.tsrc == scope::TSRC_CH2 && !wave { self.scope.ch2_level() } else { self.scope.trig_volts() },
             trig_a: crate::scope_ch2::store().scale().amps,
             rising: s.rising,
-            trig_px: su::col_of_eng(s.hpos) as i16,
+            trig_px: su::col_of_eng(view_hpos) as i16,
             pos: s.pos as i16,
             colour: sp.colour,
             bright: sp.bright,
@@ -1011,8 +1068,16 @@ impl App {
     /// A new frame from the engine: column rows (cached for previews),
     /// persistence, the graph.
     pub(super) fn sp_frame(&mut self, f: &scope::Frame, now: u64) {
+        if !self.scope.s.run || self.scope.status != 0 {
+            if !self.sp.wait_cache { self.sp.wait_pan = 0; }
+        }
         let c = cache();
         let s = self.scope.s;
+        // A new frame is based on the new trigger position itself; discard
+        // the offset used to preview that setting over the previous frame.
+        if self.sp.wait_cache && s.hpos != c.hpos {
+            self.sp.wait_pan = 0;
+        }
         // Persistence: the previous frame joins the current layer (stock
         // 4.3); layers swap every period; off in roll and STOP.
         // Persist DPO / HOT (4 / 5): no layers (the digital phosphor, sp_render).
@@ -1041,6 +1106,26 @@ impl App {
         let slope = (self.scope.row_of_code(1000.0) - r0) / 1000.0;
         let row = |code: u16| -> i32 { (r0 + slope * code as f32) as i32 };
         let n = f.data.len();
+        // Snapshot the complete short ring into a compact min/max history.
+        // This survives the next acquisition and lets WAIT pan several
+        // screens while the live scope keeps polling.
+        if f.cols.is_none() && n >= 2 && self.scope.wait_history_ok() {
+            let rec = self.scope.record();
+            if let Some(off) = rec.offset_of(&f.data).filter(|_| rec.len() >= n) {
+                let hist = wait_hist();
+                for (i, pair) in hist.iter_mut().enumerate() {
+                    let a = i * rec.len() / WAIT_HIST_COLS;
+                    let b = ((i + 1) * rec.len() / WAIT_HIST_COLS).max(a + 1).min(rec.len());
+                    let (lo, hi) = rec.min_max(a, b);
+                    let (a, b) = (row(lo), row(hi));
+                    *pair = (a.min(b).clamp(-30000, 30000) as i16, a.max(b).clamp(-30000, 30000) as i16);
+                }
+                let scale = WAIT_HIST_COLS as i64;
+                self.sp.wait_hist_anchor = ((off as i64 + n as i64 * s.hpos.clamp(0, scope::COLS as i32) as i64 / scope::COLS as i64) * scale / rec.len() as i64) as i32;
+                self.sp.wait_hist_screen = (n as i64 * scale / rec.len() as i64).max(1) as i32;
+                self.sp.wait_hist_valid = true;
+            }
+        }
         let mut pseg: Option<(i32, i32)> = None;
         crate::prof::enter(crate::prof::COLS);
         for i in 0..scope::COLS {
@@ -1134,7 +1219,9 @@ impl App {
         for j in 0..su::NCOL {
             let fy = |(a, b): (i16, i16)| if a > b { su::EMPTY } else { (su::trace_fy(h, a as i32), su::trace_fy(h, b as i32)) };
             let cols = preview_cols(c, j as i32, hpos, kx);
-            g.tr[j] = fy(preview_rows(c, &c.seg, cols, d_pos, ky, zr));
+            g.tr[j] = fy(if self.sp.wait_cache && self.sp.wait_hist_valid {
+                wait_history_rows(&self.sp, c, j as i32, hpos, kx, d_pos, ky, zr)
+            } else { preview_rows(c, &c.seg, cols, d_pos, ky, zr) });
             // The GEN trace keeps CH1's zero row, on CH1's scale until its
             // own V/div is set; CH2 on its own (only the time axis moves).
             // Owner 2026-11-01: both vanished while a stopped record was
@@ -1198,7 +1285,14 @@ impl App {
         };
         // A stopped pan moves the record under the trigger column.
         let pan = su::eng_dx(self.sp.touch.map_or(0, |t| t.pan));
-        (ky, kx, if s.run { s.hpos } else { c.hpos + pan })
+        let hpos = if self.sp.wait_cache {
+            c.hpos + self.sp.wait_pan + pan
+        } else if s.run {
+            s.hpos
+        } else {
+            c.hpos + pan
+        };
+        (ky, kx, hpos)
     }
 
     // ------------------------------------------------------------ CSV

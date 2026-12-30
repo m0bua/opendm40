@@ -2064,8 +2064,30 @@ impl App {
     /// gestures toast "Max zoom", `sp_tb_floor_toast`).
     fn scope_set(&mut self, s: scope::Settings, now: u64) {
         let stop = self.scope.s.run && !s.run;
+        let wait = self.scope.s.run && self.scope.status == 0;
+        let hpos_changed = s.hpos != self.scope.s.hpos;
+        // A fresh run must not keep browsing the previous WAIT snapshot.
+        if s.run && (!wait || s.mode == scope::TrigMode::Single || self.scope.one_shot) {
+            self.sp.wait_cache = false;
+            self.sp.wait_hist_valid = false;
+            self.sp.wait_pan = 0;
+        }
+        if wait && !self.sp.wait_cache {
+            self.sp.wait_cache = true;
+            self.sp.wait_pan = 0;
+        }
+        if self.sp.wait_cache && hpos_changed {
+            // Recenter / trigger-position changes move the trigger within
+            // the currently held WAIT record. Rebase the transient pan to
+            // the new setting until the restarted acquisition supplies a
+            // frame whose own hpos matches it.
+            self.sp.wait_pan = s.hpos - scope_page::cache_hpos();
+        }
         self.scope.apply(s, now);
-        if !stop {
+        if self.sp.wait_cache {
+            self.scope.cancel_zoom_pending();
+            self.sp_render();
+        } else if !stop {
             self.scope_invalidate();
         }
         self.sp_settings_changed();
