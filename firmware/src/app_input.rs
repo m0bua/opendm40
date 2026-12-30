@@ -388,7 +388,7 @@ impl App {
             }
             // Long press on a kept version: its delete question (fwlist.rs).
             Gesture::LongPress(p) if self.view == View::Firmware => {
-                self.device_tap(clk, p.y, true);
+                self.device_tap(clk, p.x, p.y, true);
                 captured = true;
             }
             // Long press on the A button: the inrush page (app_inrush.rs).
@@ -613,7 +613,7 @@ impl App {
             View::Inrush => self.inrush_tap(clk, x, y),
             // (The frame log handles its own taps: app_log.rs.)
             View::Decode => {}
-            View::Device | View::Firmware => self.device_tap(clk, y, false),
+            View::Device | View::Firmware => self.device_tap(clk, x, y, false),
             View::Tcor => self.tcor_tap(clk, x, y, false),
             View::Keypad | View::Range | View::Limits | View::Record | View::Settings | View::Gen => self.tap_page(clk, x, y),
             View::Dmm => {

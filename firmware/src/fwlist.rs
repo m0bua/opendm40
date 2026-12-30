@@ -53,13 +53,15 @@ struct St {
     /// delete. (All-zero initial value: .bss, not a .data image in region B.)
     sel: usize,
     del: bool,
+    del_all: bool,
+    del_all_pending: bool,
     err: bool,
 }
 
 // Backup SRAM (.bkp_bss: CPU only, zeroed at reset), not the TCM: the
 // stack's 20 KiB headroom (build.sh) had no room for it.
 #[cfg_attr(target_os = "none", link_section = ".bkp_bss")]
-static mut ST: St = St { k: [K0; MAX], nk: 0, sel: 0, del: false, err: false };
+static mut ST: St = St { k: [K0; MAX], nk: 0, sel: 0, del: false, del_all: false, del_all_pending: false, err: false };
 
 fn st() -> &'static mut St {
     unsafe { &mut *core::ptr::addr_of_mut!(ST) }
@@ -194,6 +196,7 @@ fn scan(dev: &mut dyn BlockDevice) -> Option<()> {
 pub fn open() {
     let s = st();
     s.sel = 0;
+    s.del_all = false;
     s.err = scan(crate::upload::spi()).is_none();
 }
 
@@ -218,7 +221,7 @@ pub fn draw() {
     for (i, k) in s.k[..s.nk].iter().enumerate() {
         names[i + 1] = label(k);
         vals[i + 1] = if s.sel == i + 1 {
-            if s.del { crate::ovl_str!("Delete? Tap again") } else { crate::ovl_str!("Install? Tap again") }
+            if k.cur { crate::ovl_str!("(installed)") } else { crate::ovl_str!("") }
         } else if k.cur {
             crate::ovl_str!("(installed)")
         } else {
@@ -227,6 +230,26 @@ pub fn draw() {
     }
     let n = 1 + s.nk;
     crate::ui::list_page(crate::ovl_str!("Versions"), &names[..n], &vals[..n]);
+    for i in 0..s.nk {
+        let row = i + 1;
+        let y = 44 + row as i16 * 30;
+        let installing = s.sel == row && !s.del;
+        let deleting = s.sel == row && s.del;
+        let install_bg = if installing { crate::ui::accent_colour() } else { 0x2146 };
+        let delete_bg = if deleting { 0xB0A2 } else { 0x2146 };
+        let install_text = if installing { "Install?" } else { "Install" };
+        let delete_text = if deleting { "Delete?" } else { "Delete" };
+        crate::stockfont::rbox(crate::stockfont::rect(326, y + 1, 66, 24), 4, install_bg, 0x10A3);
+        crate::stockfont::glyphs(crate::stockfont::F14, crate::stockfont::rect(326, y + 1, 66, 24), install_text, 0xF7BE, install_bg, 8, 1);
+        crate::stockfont::rbox(crate::stockfont::rect(400, y + 1, 66, 24), 4, delete_bg, 0x10A3);
+        crate::stockfont::glyphs(crate::stockfont::F14, crate::stockfont::rect(400, y + 1, 66, 24), delete_text, 0xF7BE, delete_bg, 8, 1);
+    }
+    if s.nk != 0 {
+        let bg = if s.del_all || s.del_all_pending { 0xB0A2 } else { 0x2146 };
+        crate::stockfont::rbox(crate::stockfont::rect(366, 6, 108, 28), 6, bg, 0x2966);
+        let text = if s.del_all_pending { "Deleting" } else if s.del_all { "Confirm?" } else { "Delete all" };
+        crate::stockfont::glyphs(crate::stockfont::F14, crate::stockfont::rect(366, 6, 108, 28), text, 0xF7BE, bg, 8, 1);
+    }
     if s.err {
         crate::ui::list_note(crate::ovl_str!("Disk read error"));
     } else if s.nk == 0 {
@@ -237,11 +260,52 @@ pub fn draw() {
 /// A tap / long press at `y` (below the title bar).
 #[cfg(target_os = "none")]
 #[inline(never)] // region D: never inlined into a region B caller
-pub fn touch(y: u16, long: bool) -> Out {
+pub fn touch(x: u16, y: u16, long: bool) -> Out {
     let s = st();
+    if s.del_all_pending {
+        return Out::None;
+    }
+    if y < 40 && x >= 360 && s.nk != 0 && !long {
+        if s.del_all {
+            s.del_all = false;
+            s.sel = 0;
+            s.del_all_pending = true;
+            draw();
+            return Out::None;
+        }
+        s.sel = 0;
+        s.del_all = true;
+        draw();
+        return Out::None;
+    }
+    if s.del_all {
+        s.del_all = false;
+        draw();
+    }
     let Some(r) = crate::ui::list_hit(y, 1 + s.nk) else { return Out::None };
     if r == 0 {
         return Out::None;
+    }
+    if r <= s.nk && y >= 44 + r as u16 * 30 && y < 44 + r as u16 * 30 + 27 {
+        let action = if x >= 326 && x < 392 { Some(false) } else if x >= 400 && x < 466 { Some(true) } else { None };
+        if let Some(del) = action {
+            if s.sel == r && s.del == del {
+                s.sel = 0;
+                let k = s.k[r - 1];
+                let res = if del { delete(crate::upload::spi(), k.n) } else { install(crate::upload::spi(), k.n) };
+                open();
+                draw();
+                return match res {
+                    Ok(true) => Out::Installing,
+                    Ok(false) => Out::None,
+                    Err(e) => Out::Toast(e),
+                };
+            }
+            s.sel = r;
+            s.del = del;
+            draw();
+            return Out::None;
+        }
     }
     match (s.sel, s.del) {
         (sr, del) if sr == r && !long => {
@@ -261,6 +325,45 @@ pub fn touch(y: u16, long: bool) -> Out {
             s.del = long;
             draw();
             Out::None
+        }
+    }
+}
+
+/// Delete at most one saved version per main-loop pass.
+#[cfg(target_os = "none")]
+#[inline(never)]
+pub fn poll() -> Out {
+    let (pending, first) = {
+        let s = st();
+        (s.del_all_pending, s.k.first().map(|k| k.n).unwrap_or(0))
+    };
+    if !pending {
+        return Out::None;
+    }
+    if busy().is_some() {
+        return Out::None;
+    }
+    if st().nk == 0 {
+        st().del_all_pending = false;
+        draw();
+        return Out::None;
+    }
+    match delete(crate::upload::spi(), first) {
+        Ok(_) => {
+            let ok = scan(crate::upload::spi()).is_some();
+            let s = st();
+            s.err = !ok;
+            if s.err || s.nk == 0 { s.del_all_pending = false; }
+            draw();
+            if !ok { Out::Toast(crate::ovl_str!("Disk error")) } else { Out::None }
+        }
+        Err(e) => {
+            let ok = scan(crate::upload::spi()).is_some();
+            let s = st();
+            s.del_all_pending = false;
+            s.err = !ok;
+            draw();
+            Out::Toast(e)
         }
     }
 }

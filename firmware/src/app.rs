@@ -643,18 +643,21 @@ pub fn finish_disk_writes(now: u64) {
 impl App {
     /// Before a reset (main.rs `reset_at`: DBG:RESET, DBG:UPDATE, an
     /// install from the disk): backlight, generator output and scope
-    /// acquisition off, then 20 ms for the supply to settle. A reset releases
+    /// acquisition off, then 100 ms for the supply to settle. A reset releases
     /// the power-hold pins (PE2 / PC4) until the ROM drives them again; a
     /// DBG:UPDATE right after a scope Save CSV sometimes ended in a power
     /// loss there (device 2026-11-01: POR + BOR at the next power-on, the
-    /// loader never ran; why the load matters is inferred).
+    /// loader never ran; why the load matters is inferred). A 20 ms settle
+    /// still allowed one USB install to lose the hold before the loader ran
+    /// (device 2026-12-30); allow the rails 100 ms to settle and reassert PE2.
     pub fn quiesce_for_reset(&mut self, clk: &mut Clock) {
         backlight(0);
         let mut g = self.gen.s;
         g.on = false;
         self.gen.apply(g);
         self.scope.stop_hw();
-        clk.delay_ms(20);
+        clk.delay_ms(100);
+        crate::boot::latch_on();
     }
 }
 
@@ -1384,6 +1387,12 @@ impl App {
             // with it (scope_ref.rs, in the GEN trace's place).
             if let Some(n) = crate::gallery::take_ref() {
                 self.gallery_ref(n, clk);
+            }
+            return;
+        }
+        if self.view == View::Firmware {
+            if let crate::fwlist::Out::Toast(e) = crate::fwlist::poll() {
+                self.toast(now, e, false);
             }
             return;
         }

@@ -1251,6 +1251,8 @@ enum Dlg {
     Delete,
     /// Confirmed, the delete runs in the next poll.
     Deleting,
+    DeleteAll,
+    DeletingAll,
     /// Title, body.
     Info(&'static str, &'static str),
 }
@@ -1336,6 +1338,7 @@ const P_MSG: u8 = 32;
 pub struct Gallery {
     mode: Mode,
     dlg: Dlg,
+    dialog_from_grid: bool,
     st: St,
     busy: Option<Busy>,
     v: Option<Vol>,
@@ -1386,6 +1389,7 @@ impl Gallery {
         Gallery {
             mode: Mode::Grid,
             dlg: Dlg::Delete,
+            dialog_from_grid: false,
             st: St::Listing,
             busy: None,
             v: None,
@@ -1433,7 +1437,7 @@ impl Gallery {
     #[inline(never)] // .cold (link-native.x): not inlined into the hot caller
     pub fn back(&mut self) -> Out {
         match self.mode {
-            Mode::Dialog if self.dlg != Dlg::Deleting => self.close_dialog(),
+            Mode::Dialog if !matches!(self.dlg, Dlg::Deleting | Dlg::DeletingAll) => self.close_dialog(),
             Mode::Dialog => {}
             Mode::View => self.to_grid(),
             Mode::Grid => return Out::Exit,
@@ -1454,6 +1458,15 @@ impl Gallery {
                     Some(false) => self.close_dialog(),
                     None => {}
                 },
+                Dlg::DeleteAll => match crate::dialog::power_off_hit(p.x, p.y) {
+                    Some(true) => {
+                        self.dlg = Dlg::DeletingAll;
+                        self.dialog_from_grid = true;
+                        self.need |= N_DEL;
+                    }
+                    Some(false) => self.close_dialog(),
+                    None => {}
+                },
                 Dlg::Info(..) if inside(OK_BTN, p.x, p.y) => self.close_dialog(),
                 _ => {}
             },
@@ -1461,15 +1474,23 @@ impl Gallery {
                 if (p.y as i16) < BAR_H {
                     return Out::Exit;
                 }
-                if self.st != St::Ok || self.total == 0 {
+                if self.st != St::Ok {
                     return Out::Stay;
                 }
                 if (p.y as i16) >= NAV_Y - 4 {
                     if (p.x as i16) < PREV_X + NAV_W + 10 {
                         self.turn(-1);
+                    } else if (p.x as i16) >= 136 && (p.x as i16) < 238 && self.total != 0 {
+                        self.mode = Mode::Dialog;
+                        self.dlg = Dlg::DeleteAll;
+                        self.dialog_from_grid = true;
+                        self.paint |= P_DLG;
                     } else if (p.x as i16) >= NEXT_X - 10 {
                         self.turn(1);
                     }
+                    return Out::Stay;
+                }
+                if self.total == 0 {
                     return Out::Stay;
                 }
                 for i in 0..self.n {
@@ -1542,7 +1563,11 @@ impl Gallery {
         }
         if self.need & N_DEL != 0 {
             self.need &= !N_DEL;
-            self.delete(disk);
+            if self.dlg == Dlg::DeletingAll {
+                self.delete_all_slice(disk);
+            } else {
+                self.delete(disk);
+            }
         } else if self.need & N_LIST != 0 {
             self.need &= !N_LIST;
             self.catalog(disk);
@@ -1674,6 +1699,12 @@ impl Gallery {
     }
 
     fn close_dialog(&mut self) {
+        if self.dialog_from_grid {
+            self.dialog_from_grid = false;
+            self.mode = Mode::Grid;
+            self.paint |= P_ALL;
+            return;
+        }
         self.mode = Mode::View;
         if self.cur.kind == Kind::Bmp && self.full && self.vmsg.is_none() {
             let b = crate::dialog::BOX;
@@ -1910,6 +1941,40 @@ impl Gallery {
                 if m == "File not found" {
                     self.need |= N_LIST | N_FIND;
                 }
+            }
+        }
+    }
+
+    /// One file per main-loop pass, so clearing a gallery keeps input and USB responsive.
+    fn delete_all_slice(&mut self, disk: &mut dyn BlockDevice) {
+        let mut first = [csvlog::FileInfo { name: [0; 11], size: 0, kind: Kind::Bmp, in_dir: false }; 1];
+        match csvlog::list_on(disk, &mut first) {
+            Ok(cat) if cat.total == 0 => {
+                self.mode = Mode::Grid;
+                self.dialog_from_grid = false;
+                self.st = St::Listing;
+                self.need |= N_LIST | N_PAGE;
+                self.paint |= P_ALL;
+            }
+            Ok(_) => match csvlog::delete_on(disk, &first[0].name) {
+                Ok(()) => self.need |= N_DEL,
+                Err(GErr::Busy) => {
+                    self.dlg = Dlg::Info("Cannot delete", "Disk busy, try again");
+                    self.paint |= P_DLG;
+                }
+                Err(GErr::NotFound) => self.need |= N_DEL,
+                Err(_) => {
+                    self.dlg = Dlg::Info("Cannot delete", "Delete failed");
+                    self.paint |= P_DLG;
+                }
+            },
+            Err(GErr::Busy) => {
+                self.dlg = Dlg::Info("Cannot delete", "Disk busy, try again");
+                self.paint |= P_DLG;
+            }
+            Err(_) => {
+                self.dlg = Dlg::Info("Cannot delete", "Delete failed");
+                self.paint |= P_DLG;
             }
         }
     }
@@ -2416,17 +2481,18 @@ impl Gallery {
             sf::rbox(rect(x, NAV_Y, NAV_W, NAV_H), 6, M_TILE, M_BG);
             sf::glyphs(sf::TEXT22, rect(x, NAV_Y, NAV_W, NAV_H), txt, if on { FG } else { DIM }, M_TILE, 8, 0);
         }
-        let mut t = Tb::new();
-        match self.busy {
-            Some(_) => t.s("Disk busy"),
-            None => {
-                t.s("Page ");
-                t.u(self.page + 1);
-                t.s(" of ");
-                t.u(pages);
-            }
+        if self.busy.is_none() {
+            sf::rbox(rect(136, NAV_Y, 100, NAV_H), 6, D_RED, M_BG);
+            sf::glyphs(sf::F14, rect(136, NAV_Y, 100, NAV_H), "Delete all", FG, D_RED, 8, 1);
+        } else {
+            small(rect(136, NAV_Y, 100, NAV_H), "Disk busy", FG, M_BG, 8);
         }
-        small(rect(PREV_X + NAV_W + 6, NAV_Y, NEXT_X - PREV_X - NAV_W - 12, NAV_H), t.str(), FG, M_BG, 8);
+        let mut t = Tb::new();
+        t.s("Page ");
+        t.u(self.page + 1);
+        t.s(" of ");
+        t.u(pages);
+        small(rect(240, NAV_Y, 112, NAV_H), t.str(), FG, M_BG, 8);
     }
 
     /// Static part of tile `i` (frame, placeholder, name and size); its
@@ -2463,6 +2529,7 @@ impl Gallery {
                 let t = if self.cur.kind == Kind::Csv { "Delete this log?" } else { "Delete screenshot?" };
                 dialog_box(t, name_txt(&self.cur.name).str(), Some("Delete"))
             }
+            Dlg::DeleteAll | Dlg::DeletingAll => dialog_box("Delete all gallery files?", "Screenshots and logs", Some("Delete all")),
             Dlg::Info(t, m) => dialog_box(t, m, None),
         }
     }

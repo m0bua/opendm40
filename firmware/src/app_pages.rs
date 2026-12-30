@@ -224,7 +224,7 @@ impl App {
     /// A tap on the Device page, a tap / long press on its Versions page
     /// (pages only: region C).
     #[inline(never)]
-    pub(super) fn device_tap(&mut self, clk: &mut Clock, y: u16, long: bool) {
+    pub(super) fn device_tap(&mut self, clk: &mut Clock, x: u16, y: u16, long: bool) {
         let now = clk.now_ms();
         if self.view == View::Device {
             // The Versions row: the kept firmware versions (fwlist.rs, in
@@ -238,11 +238,11 @@ impl App {
             }
             return;
         }
-        if ui::title_back_hit(y) && !long {
+        if ui::title_back_hit(y) && x < 360 && !long {
             self.show(View::Device, clk);
             return;
         }
-        match crate::fwlist::touch(y, long) {
+        match crate::fwlist::touch(x, y, long) {
             crate::fwlist::Out::Installing => self.toast(now, "Installing firmware...", true),
             crate::fwlist::Out::Toast(e) => self.toast(now, e, false),
             crate::fwlist::Out::None => {}
