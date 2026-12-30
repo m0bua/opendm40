@@ -773,7 +773,7 @@ impl App {
                 self.sp_settings_changed();
             }
             su::MfHit::Persist(i) => {
-                self.sp.persist = i.min(if crate::scope_dpo::ENABLED { 5 } else { 3 });
+                self.sp.persist = i.min(if crate::scope_dpo::ENABLED { 6 } else { 3 });
                 self.sp_settings_changed();
             }
             su::MfHit::Rising(r) => {

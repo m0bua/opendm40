@@ -767,7 +767,7 @@ fn gen_channel(ck: &mut Checker, out: &str) {
                 if !(matches!(hit(scope_ui::DK_MINUS), scope_ui::MfHit::Decay(false)) && matches!(hit(scope_ui::DK_PLUS), scope_ui::MfHit::Decay(true))) {
                     ck.fail("gen/dpo-decay", "Decay - / + not hit".to_string());
                 }
-                if !matches!(scope_ui::mf_hit(1, &pd, 24 + 29 * 4 + 14, 137), scope_ui::MfHit::Persist(4)) {
+                if !matches!(scope_ui::mf_hit(1, &pd, 24 + 30 * 4 + 14, 195), scope_ui::MfHit::Persist(4)) {
                     ck.fail("gen/dpo-decay", "Persist DPO lost its hit".to_string());
                 }
                 if !matches!(scope_ui::mf_hit(1, &pd, 160, 93), scope_ui::MfHit::HiRes(_)) {

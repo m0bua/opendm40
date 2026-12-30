@@ -434,7 +434,10 @@ impl App {
             | ((m.win ^ d.win) as u32 & 7) << 16
             | ((m.hz ^ d.hz) as u32 & 3) << 19
             // Bit 21: Display > Hi-res.
-            | (self.sp.hires as u32) << 21;
+            | (self.sp.hires as u32) << 21
+            // Bit 22: Display > Persist ALL (the old p[11] Scope drag bits
+            // are left untouched for compatibility with previous records).
+            | ((self.sp.persist == 6) as u32) << 22;
         p[1] = ((m.fft_off - d.fft_off) as i16 as u16 as u32) | ((m.abs_off - d.abs_off) as i16 as u16 as u32) << 16;
         p[2] = m.ctr.to_bits();
         // [3] trigger type / pulse condition / runt row - default; [4] the
@@ -548,6 +551,9 @@ impl App {
         };
         if p[3] >> 15 & 1 != 0 && crate::scope_dpo::ENABLED {
             self.sp.persist = 4 + (self.sp.persist & 1);
+        }
+        if p[0] >> 22 & 1 != 0 && crate::scope_dpo::ENABLED {
+            self.sp.persist = 6;
         }
         self.scope.fcnt.want = p[5] >> 27 & 1 != 0;
         self.sp.auto_trigger = p[5] >> 28 & 1 != 0;

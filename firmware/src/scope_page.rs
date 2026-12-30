@@ -966,7 +966,11 @@ impl App {
         const DPO_MORE: usize = 16;
         let h = if self.view == View::DmmScope { 301 - su::COMBINED_TOP } else { 281 };
         let tau = crate::scope_dpo::DECAY_MS[(self.sp.decay as usize).min(crate::scope_dpo::DECAY_MS.len() - 1)];
-        crate::scope_dpo::begin(h as i16, self.now as u32, tau);
+        if self.sp.persist == 6 {
+            crate::scope_dpo::begin_all(h as i16, self.now as u32);
+        } else {
+            crate::scope_dpo::begin(h as i16, self.now as u32, tau);
+        }
         let n = f.data.len();
         // Rows of the 280-row model -> 1/16 frame rows (scope_dpo::row16).
         let k16 = ((h - 3) * 16) as f32 / 278.0;
@@ -1010,6 +1014,7 @@ impl App {
             return;
         }
         let m = self.sp_model(now);
+        crate::scope_dpo::finish_all();
         su::update(&m);
         if self.sp.bubble && self.sp.bubble_dirty {
             self.sp.bubble_dirty = false;
@@ -1259,7 +1264,11 @@ impl App {
             if fresh && !crate::scope_dpo::take_fed() {
                 let tau = crate::scope_dpo::DECAY_MS[(self.sp.decay as usize).min(crate::scope_dpo::DECAY_MS.len() - 1)];
                 crate::prof::enter(crate::prof::DFADE);
-                crate::scope_dpo::frame(&g.tr, h as i16, self.now as u32, tau);
+                if self.sp.persist == 6 {
+                    crate::scope_dpo::frame_all(&g.tr, h as i16, self.now as u32);
+                } else {
+                    crate::scope_dpo::frame(&g.tr, h as i16, self.now as u32, tau);
+                }
                 crate::prof::exit(crate::prof::DFADE);
             }
             g.tr = [su::EMPTY; su::NCOL];

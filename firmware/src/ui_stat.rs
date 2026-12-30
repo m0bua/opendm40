@@ -109,7 +109,7 @@ impl<'a> Look<'a> {
     #[inline(never)]
     fn of(g: &'a Graph) -> Look<'a> {
         let d = &g.d_deco;
-        let dcol = if g.d_dpo != 0 { crate::scope_dpo::colours(d.trace, g.d_dpo == 2) } else { [C_FILL; crate::scope_dpo::NLV] };
+        let dcol = if g.d_dpo != 0 { crate::scope_dpo::colours(d.trace, g.d_dpo == 2, g.d_dpo == 3) } else { [C_FILL; crate::scope_dpo::NLV] };
         Look { g, rows: row_classes(d.fh, &d.h), dcol }
     }
 

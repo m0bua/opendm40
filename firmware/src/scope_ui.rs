@@ -2071,8 +2071,8 @@ pub struct Graph {
     next: u16,
     /// A trace-only flush stopped at `next` (not all columns drawn yet).
     part: bool,
-    /// Digital phosphor (scope_dpo.rs): 0 off, 1 DPO (the trace colour's
-    /// brightness), 2 HOT (heat colours); CH1 is drawn from its counts.
+    /// Phosphor / ALL layers: 0 off, 1 DPO (trace brightness), 2 HOT (heat),
+    /// 3 ALL (solid batch of captured CH1 traces).
     pub dpo: u8,
     d_dpo: u8,
 }
@@ -2420,6 +2420,11 @@ impl Graph {
         self.holes[i] = r;
     }
 
+    /// A budgeted repaint is still working through previous columns.
+    pub fn flush_pending(&self) -> bool {
+        self.part
+    }
+
     /// Clear the trace and persistence (an empty graph).
     pub fn clear(&mut self) {
         self.tr = [EMPTY; NCOL];
@@ -2457,7 +2462,11 @@ impl Graph {
         }
         let full = !self.valid || d.grid != o.grid || d.trace != o.trace || d.half != o.half || d.math != o.math || d.top != o.top || d.fh != o.fh || dm != self.d_dpo;
         // The phosphor's count -> colour table and a pixel's colour from it.
-        let dcol = if dm != 0 { crate::scope_dpo::colours(d.trace, dm == 2) } else { [C_FILL; crate::scope_dpo::NLV] };
+        let dcol = if dm != 0 {
+            crate::scope_dpo::colours(d.trace, dm == 2, dm == 3)
+        } else {
+            [C_FILL; crate::scope_dpo::NLV]
+        };
         let dpx = |fx: i16, fy: i16| -> Option<Color> {
             if dm == 0 {
                 return None;
@@ -2557,7 +2566,12 @@ impl Graph {
         let mut prof_q = [0u32; 3];
         // Trace-only: per-column bookkeeping, from the resume column, under
         // the device's time budget (`FLUSH_BUDGET`).
-        let trace_only = !full && d == o && self.holes == self.d_holes;
+        let trace_only = !full
+            && d == o
+            && self.holes == self.d_holes
+            // ALL publishes a complete batch at once. Keep that repaint in
+            // one pass so the old batch is replaced without a visible gap.
+            && !(dm == 3 && crate::scope_dpo::any());
         let start = if trace_only { self.next as usize % NCOL } else { 0 };
         #[cfg(target_os = "none")]
         let t0 = cycles();
@@ -3780,6 +3794,8 @@ pub fn popup_box(p: Popup) -> Option<Rect> {
 }
 
 /// MF settings popup (FUN_08037574), tab 0..4.
+#[inline(never)] // .cold (link-native.x): popup page draw
+#[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
 pub fn draw_mf(tab: u8, v: &PopVals) {
     let tab = tab.min(4);
     let page_h = MF_PAGE_H[tab as usize];
@@ -3843,35 +3859,32 @@ pub fn draw_mf(tab: u8, v: &PopVals) {
         }
         1 => {
             fill_c(rect(14, 61, 399, 100), pc, C_POP_BG);
-            for (r, t) in [(rect(24, 61, 189, 20), "Roll:"), (rect(24, 105, 72, 20), "Persist:"), (rect(214, 61, 189, 20), "Brightness:"), (rect(214, 105, 189, 20), "Grid intensity:")] {
+            for (r, t) in [(rect(24, 61, 189, 20), "Roll:"), (rect(214, 61, 189, 20), "Brightness:"), (rect(214, 105, 189, 20), "Grid intensity:")] {
                 fill_text(r, pc, C_POP_BG, sf::SC_F16, r, t, C_FILL, 1, 0);
             }
             option_list(rect(24, 81, 88, 24), pc, &["On", "Off"], 44, if v.roll { 0 } else { 1 });
             // opendm40: Hi-res (a column's mean instead of its min .. max).
             fill_text(rect(116, 61, 88, 20), pc, C_POP_BG, sf::SC_F16, rect(116, 61, 88, 20), "Hi-res:", C_FILL, 1, 0);
             option_list(rect(116, 81, 88, 24), pc, &["On", "Off"], 44, if v.hires { 0 } else { 1 });
-            // opendm40: DPO / HOT, the digital phosphor (scope_dpo.rs).
+            mf_display_values(v);
+            // opendm40: the computed generator trace.
+            fill_c(rect(14, 161, 399, 50), pc, C_POP_BG);
+            // Off / the computed GEN trace / REF (scope_ref.rs) in its place.
+            fill_text(GT_LABEL, pc, C_POP_BG, sf::SC_F16, GT_LABEL, "Trace (GEN / REF):", C_FILL, 1, 0);
+            option_list(GT_LIST, pc, &["Off", "REF"], 44, v.ref_on as usize);
+            fill_text(rect(24, 163, 72, 20), pc, C_POP_BG, sf::SC_F16, rect(24, 163, 72, 20), "Persist:", C_FILL, 1, 0);
             if crate::scope_dpo::ENABLED {
-                option_list(rect(24, 125, 176, 24), pc, &["OFF", "MIN", "1S", "INF", "DPO", "HOT"], 29, v.persist as usize);
-                // The phosphor's decay (scope_dpo::DECAY_MS), right of the
-                // Persist label while DPO / HOT is on.
-                fill_c(rect(96, 105, 112, 20), pc, C_POP_BG);
-                if v.persist >= 4 {
+                if (4..=5).contains(&v.persist) {
                     rbox_text(DK_MINUS, pc, 8, C_BAR, C_POP_BG, sf::SC_F16, "-", C_WHITE);
                     rbox_text(DK_PLUS, pc, 8, C_BAR, C_POP_BG, sf::SC_F16, "+", C_WHITE);
                     let n = crate::scope_dpo::DECAY_NAMES[(v.decay as usize).min(crate::scope_dpo::DECAY_NAMES.len() - 1)];
                     fill_text(DK_VALUE, pc, C_POP_BG, sf::SC_F16, DK_VALUE, n, C_FILL, 8, 0);
                 }
+                option_list(rect(24, 183, 210, 24), pc, &["OFF", "MIN", "1S", "INF", "DPO", "HOT", "ALL"], 30, v.persist as usize);
             } else {
-                option_list(rect(24, 125, 176, 24), pc, &["OFF", "MIN", "1S", "INF"], 44, v.persist as usize);
+                option_list(rect(24, 183, 176, 24), pc, &["OFF", "MIN", "1S", "INF"], 44, v.persist as usize);
             }
-            mf_display_values(v);
-            // opendm40: the computed generator trace.
-            fill_c(rect(14, 161, 399, 50), pc, C_POP_BG);
-            fill_text(GT_LABEL, pc, C_POP_BG, sf::SC_F16, GT_LABEL, "Trace (GEN / REF):", C_FILL, 1, 0);
-            // Off / the computed GEN trace / REF (scope_ref.rs) in its place.
-            option_list(GT_LIST, pc, &["Off", "REF"], 44, v.ref_on as usize);
-            fill_text(rect(214, 163, 180, 20), pc, C_POP_BG, sf::SC_F16, rect(214, 163, 180, 20), "Cursors:", C_FILL, 1, 0);
+            fill_text(rect(311, 163, 92, 20), pc, C_POP_BG, sf::SC_F16, rect(311, 163, 92, 20), "Cursors:", C_FILL, 1, 0);
             for (i, label) in ["X", "Y"].iter().enumerate() {
                 let r = rect(CURSOR_BUTTON.x + i as i16 * 48, CURSOR_BUTTON.y, 44, CURSOR_BUTTON.h);
                 let active = v.cursor & (1 << i) != 0;
@@ -3983,13 +3996,13 @@ pub const TR_HINT: Rect = rect(214, 236, 189, 18);
 pub const TS_LABEL: Rect = rect(24, 162, 180, 18);
 pub const TS_LIST: Rect = rect(24, 180, 180, 24);
 pub const TS_NOTE: Rect = rect(214, 208, 189, 24);
-pub const GT_LABEL: Rect = rect(24, 163, 180, 20);
+pub const GT_LABEL: Rect = rect(24, 105, 180, 20);
 /// Display > Decay - / value / + (DPO / HOT), right of "Persist:".
-pub const DK_MINUS: Rect = rect(98, 106, 30, 18);
-pub const DK_VALUE: Rect = rect(130, 106, 40, 18);
-pub const DK_PLUS: Rect = rect(172, 106, 30, 18);
-pub const GT_LIST: Rect = rect(24, 183, 132, 24);
-pub const CURSOR_BUTTON: Rect = rect(214, 183, 92, 24);
+pub const DK_MINUS: Rect = rect(98, 164, 30, 18);
+pub const DK_VALUE: Rect = rect(130, 164, 40, 18);
+pub const DK_PLUS: Rect = rect(172, 164, 30, 18);
+pub const GT_LIST: Rect = rect(24, 125, 132, 24);
+pub const CURSOR_BUTTON: Rect = rect(311, 183, 92, 24);
 pub const C2_MINUS: Rect = rect(214, 235, 36, 20);
 pub const C2_VALUE: Rect = rect(254, 235, 104, 20);
 pub const C2_PLUS: Rect = rect(362, 235, 36, 20);
@@ -4117,11 +4130,11 @@ pub fn mf_hit(tab: u8, v: &PopVals, x: i16, y: i16) -> MfHit {
                 MfHit::Roll(i == 0)
             } else if let Some(i) = option_hit(rect(116, 81, 88, 24), 2, 44, x, y) {
                 MfHit::HiRes(i == 0)
-            } else if crate::scope_dpo::ENABLED && v.persist >= 4 && rect(DK_MINUS.x - 2, DK_MINUS.y - 2, DK_MINUS.w + 3, DK_MINUS.h + 3).has(x, y) {
+            } else if crate::scope_dpo::ENABLED && (4..=5).contains(&v.persist) && rect(DK_MINUS.x - 2, DK_MINUS.y - 2, DK_MINUS.w + 3, DK_MINUS.h + 3).has(x, y) {
                 MfHit::Decay(false)
-            } else if crate::scope_dpo::ENABLED && v.persist >= 4 && rect(DK_PLUS.x - 1, DK_PLUS.y - 2, DK_PLUS.w + 2, DK_PLUS.h + 3).has(x, y) {
+            } else if crate::scope_dpo::ENABLED && (4..=5).contains(&v.persist) && rect(DK_PLUS.x - 1, DK_PLUS.y - 2, DK_PLUS.w + 2, DK_PLUS.h + 3).has(x, y) {
                 MfHit::Decay(true)
-            } else if let Some(i) = if crate::scope_dpo::ENABLED { option_hit(rect(24, 125, 176, 24), 6, 29, x, y) } else { option_hit(rect(24, 125, 176, 24), 4, 44, x, y) } {
+            } else if let Some(i) = if crate::scope_dpo::ENABLED { option_hit(rect(24, 183, 210, 24), 7, 30, x, y) } else { option_hit(rect(24, 183, 176, 24), 4, 44, x, y) } {
                 MfHit::Persist(i)
             } else if rect(204, 75, 210, 36).has(x, y) {
                 MfHit::Bright

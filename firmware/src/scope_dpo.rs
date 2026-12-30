@@ -1,6 +1,7 @@
 //! Digital phosphor (Display > Persist DPO / HOT, feature `dpo`): CH1's
 //! trace as a hit intensity per graph cell, drawn by `scope_ui::Graph::flush`
-//! in a brightness (DPO) or heat (HOT) ramp of 60 shades.
+//! in a brightness (DPO) or heat (HOT) ramp of 60 shades. `ALL` uses the
+//! same temporary memory for solid trace pixels, cleared into a new batch.
 //!
 //! Cells (owner 2026-11-29, "pixel brightness", variant B): one column x 2
 //! frame rows (NC = 140 a column; before, 8-row cells with 8-bit counts and
@@ -10,7 +11,8 @@
 //! to a saturated core. A hit of weight w moves the state to the value
 //! v(s) + w, rounded at random between the two nearest states (an unbiased
 //! counter); the decay takes the value down by e^(-dt / tau), as whole
-//! state steps at random (`STEP`: 1 / ln 1.5 steps per tau).
+//! state steps at random (`STEP`: 1 / ln 1.5 steps per tau). ALL stores a
+//! single hit per pixel and skips the intensity and decay path.
 //!
 //! Hits (`hit`): a column's trace span from its lowest to its highest
 //! sample, in 1/16 frame rows from the 10-bit codes (scope_page.rs
@@ -46,6 +48,12 @@ pub const ENABLED: bool = cfg!(feature = "dpo") || cfg!(not(target_os = "none"))
 pub const NC: usize = 140;
 const PER: usize = NC / 2;
 const BYTES: usize = if ENABLED { su::NCOL * PER } else { 0 };
+/// One exact 1-bit pixel map for ALL. Two maps fit in the phosphor loan:
+/// one batch is shown while the next is collected.
+const ALL_BYTES: usize = su::NCOL * (2 * NC) / 8;
+const ALL_COL_BYTES: usize = (2 * NC) / 8;
+const ALL_TOTAL: usize = 2 * ALL_BYTES;
+const _: () = assert!(su::NCOL * (2 * NC) % 8 == 0 && (2 * NC) % 8 == 0 && ALL_TOTAL <= BYTES);
 /// `levels`' rows: by frame row, 0 and the two past the last cell too.
 pub const ROWS: usize = 2 * NC + 3;
 /// Colour levels (0: none; `colours`).
@@ -85,6 +93,12 @@ pub struct Dpo {
     w: u32,
     /// Frame height the cells were taken at (another view: start over).
     h: i16,
+    /// `ALL` stores captured traces as solid pixels in batches between repaints.
+    all: bool,
+    /// Bank being displayed and bank being filled (`ALL` only).
+    shown: u8,
+    filling: u8,
+    ready: bool,
     /// The random state (xorshift32; 0 at reset: seeded on first use).
     rng: u32,
     /// sp_frame fed this frame's hits (`fed`).
@@ -92,7 +106,7 @@ pub struct Dpo {
 }
 
 #[cfg_attr(target_os = "none", link_section = ".sram_bss")]
-static mut D: Dpo = Dpo { cnt: core::ptr::null_mut(), gen: 0, dirty: [(0, 0); su::NCOL], any: false, t_fade: 0, t_hit: 0, w: 0, h: 0, rng: 0, fed: false };
+static mut D: Dpo = Dpo { cnt: core::ptr::null_mut(), gen: 0, dirty: [(0, 0); su::NCOL], any: false, t_fade: 0, t_hit: 0, w: 0, h: 0, all: false, shown: 0, filling: 1, ready: false, rng: 0, fed: false };
 /// The host tools' cells (no scope buffer there).
 #[cfg(not(target_os = "none"))]
 static mut HOST: [u8; BYTES] = [0; BYTES];
@@ -165,6 +179,10 @@ pub fn attach(mem: Option<(*mut u8, u32)>) {
                 unsafe { core::ptr::write_bytes(p, 0, BYTES) };
                 s.dirty = [(0, 0); su::NCOL];
                 s.any = false;
+                s.all = false;
+                s.shown = 0;
+                s.filling = 1;
+                s.ready = false;
             }
         }
     }
@@ -174,7 +192,25 @@ pub fn attach(mem: Option<(*mut u8, u32)>) {
 /// `out` (rows a - 1 and b + 1 may be written too).
 #[inline]
 pub fn levels(i: usize, a: i16, b: i16, out: &mut [u8; ROWS]) {
-    let (Some(m), true) = (cells(), i < su::NCOL && a <= b) else {
+    if i >= su::NCOL || a > b {
+        out.fill(0);
+        return;
+    }
+    if d().all {
+        let base = d().shown as usize * ALL_BYTES * 8 + i * (2 * NC);
+        let p = cntp();
+        if p.is_null() {
+            out.fill(0);
+            return;
+        }
+        out.fill(0);
+        for fy in a.max(1)..=b.min((2 * NC) as i16) {
+            let px = base + fy as usize - 1;
+            out[fy as usize] = if unsafe { *p.add(px / 8) } & (1 << (px & 7)) != 0 { 60 } else { 0 };
+        }
+        return;
+    }
+    let Some(m) = cells() else {
         out.fill(0);
         return;
     };
@@ -209,6 +245,10 @@ pub fn get_px(i: usize, fy: i16) -> u8 {
     if !ENABLED || p.is_null() || i >= su::NCOL || !(0..2 * NC as i32).contains(&r) {
         return 0;
     }
+    if d().all {
+        let px = d().shown as usize * ALL_BYTES * 8 + i * (2 * NC) + r as usize;
+        return if unsafe { *p.add(px / 8) } & (1 << (px & 7)) != 0 { 60 } else { 0 };
+    }
     let c = r as usize / 2;
     // SAFETY: i * PER + c / 2 < BYTES (i < NCOL, c < NC); the neighbour
     // checked against 0 / NC.
@@ -239,6 +279,15 @@ pub fn clear() {
         return;
     };
     let s = d();
+    if s.all {
+        m.fill(0);
+        s.dirty = [(0, NC as u8); su::NCOL];
+        s.any = true;
+        s.shown = 0;
+        s.filling = 1;
+        s.ready = false;
+        return;
+    }
     for i in 0..su::NCOL {
         let col = &mut m[i * PER..(i + 1) * PER];
         let lo = col.iter().position(|&b| b != 0);
@@ -264,14 +313,34 @@ pub fn row16(h: i16, r: f32) -> i32 {
 /// by the time since the last frame (`tau` ms, 0: INF). Before its `hit`s.
 #[inline(never)] // .cold (link-native.x): per frame / flush, never with a stream
 pub fn begin(h: i16, now: u32, tau: u32) {
+    begin_inner(h, now, tau, false);
+}
+
+/// Start / continue the hidden ALL collection buffer before rendering.
+#[inline(never)]
+pub fn begin_all(h: i16, now: u32) {
+    begin_inner(h, now, 0, true);
+}
+
+#[inline(never)]
+fn begin_inner(h: i16, now: u32, tau: u32, all: bool) {
+    if !ENABLED || cntp().is_null() {
+        return;
+    }
+    NCH.store(0, core::sync::atomic::Ordering::Relaxed);
+    if d().h != h || d().all != all {
+        clear();
+        d().h = h;
+        d().all = all;
+        d().shown = 0;
+        d().filling = 1;
+    }
+    if all {
+        return;
+    }
     let Some(m) = cells() else {
         return;
     };
-    NCH.store(0, core::sync::atomic::Ordering::Relaxed);
-    if d().h != h {
-        clear();
-        d().h = h;
-    }
     let s = d();
     s.w = W * now.wrapping_sub(s.t_hit).min(DT) / DT;
     s.t_hit = now;
@@ -282,6 +351,49 @@ pub fn begin(h: i16, now: u32, tau: u32) {
     s.t_fade = now;
     if tau != 0 {
         decay(m, s, ((dt as u64 * STEP / tau as u64).min(15 << 16)) as u32);
+    }
+}
+
+/// Replace the displayed batch with the completed hidden collection.
+/// Compare before swapping so unchanged pixels never need an erase pass.
+#[inline(never)]
+fn all_publish() {
+    let p = cntp();
+    if p.is_null() { return; }
+    let s = d();
+    let (shown, filling) = (s.shown as usize * ALL_BYTES, s.filling as usize * ALL_BYTES);
+    for i in 0..su::NCOL {
+        let (mut first, mut last) = (u16::MAX, 0u16);
+        let col = i * ALL_COL_BYTES;
+        for j in 0..ALL_COL_BYTES {
+            let bits = unsafe { *p.add(shown + col + j) ^ *p.add(filling + col + j) };
+            if bits != 0 {
+                first = first.min((8 * j + bits.trailing_zeros() as usize) as u16);
+                last = last.max((8 * j + 7 - bits.leading_zeros() as usize) as u16);
+            }
+        }
+        if first != u16::MAX {
+            mark(&mut s.dirty[i], first as usize / 2);
+            mark(&mut s.dirty[i], last as usize / 2);
+            s.any = true;
+        }
+    }
+    core::mem::swap(&mut s.shown, &mut s.filling);
+    // SAFETY: the old displayed bank is now the hidden collection bank.
+    unsafe { core::ptr::write_bytes(p.add(shown), 0, ALL_BYTES) };
+}
+
+/// Publish the collected set only after the last graph repaint completed.
+/// This prevents one screen update from mixing two banks' columns.
+#[inline(never)]
+pub fn finish_all() {
+    let ready = {
+        let s = d();
+        s.all && s.ready && !s.any
+    };
+    if ready && !crate::scope_ui::graph().flush_pending() {
+        d().ready = false;
+        all_publish();
     }
 }
 
@@ -354,7 +466,13 @@ pub struct Pen {
 /// (dark cells only, half the weight). None: no cells.
 #[inline]
 pub fn pen(main: bool) -> Option<Pen> {
-    let (m, s) = (cells()?, d());
+    if !ENABLED || cntp().is_null() {
+        return None;
+    }
+    let s = d();
+    let (at, len) = if s.all { (s.filling as usize * ALL_BYTES, ALL_BYTES) } else { (0, BYTES) };
+    // SAFETY: either regular cells or one of the two ALL bitmap banks.
+    let m = unsafe { core::slice::from_raw_parts_mut(cntp().add(at), len) };
     let w = if main { s.w } else { s.w / 2 };
     Some(Pen { m, bot: 16 * (s.h as i32 - 1).min(2 * NC as i32 + 1), w, main, s })
 }
@@ -378,6 +496,15 @@ impl Pen {
         if i >= su::NCOL || a16 > b16 || lo >= hi {
             return;
         }
+        if s.all {
+            let first = ((lo - 16) / 16).max(0) as usize;
+            let last = ((hi - 17) / 16).max(0) as usize;
+            for r in first..=last.min(2 * NC - 1) {
+                let px = i * (2 * NC) + r;
+                m[px / 8] |= 1 << (px & 7);
+            }
+            return;
+        }
         let len = (b16 + 16 - a16).clamp(16, 96) as u32;
         // Cell c: frame rows 2c + 1, 2c + 2, i.e. [32 c + 16, 32 c + 48).
         let (mut c, end) = ((lo as u32 as usize - 16) / 32, ((hi as u32 as usize - 17) / 32 + 1).min(NC));
@@ -385,7 +512,7 @@ impl Pen {
         let mut ch = false;
         while c < end {
             // A further screen only lights dark cells: eight lit ones at once.
-            if !main && c & 1 == 0 && c + 8 <= end {
+            if !s.all && !main && c & 1 == 0 && c + 8 <= end {
                 // SAFETY: c / 2 + 4 <= end / 2 <= PER.
                 let x = unsafe { col.as_ptr().add(c / 2).cast::<u32>().read_unaligned() };
                 if (x | x >> 1 | x >> 2 | x >> 3) & 0x1111_1111 == 0x1111_1111 {
@@ -416,7 +543,11 @@ impl Pen {
 /// sp_frame fed this frame's hits from the record (sub-row positions):
 /// sp_render then skips its whole-row ones. Taken: reset.
 pub fn set_fed() {
-    d().fed = true;
+    let s = d();
+    s.fed = true;
+    if s.all {
+        s.ready = true;
+    }
 }
 
 pub fn take_fed() -> bool {
@@ -429,6 +560,19 @@ pub fn take_fed() -> bool {
 #[inline(never)] // .cold (link-native.x): per frame / flush, never with a stream
 pub fn frame(tr: &[(i16, i16); su::NCOL], h: i16, now: u32, tau: u32) {
     begin(h, now, tau);
+    frame_hits(tr);
+}
+
+/// One fresh whole-row frame in ALL mode.
+#[inline(never)]
+pub fn frame_all(tr: &[(i16, i16); su::NCOL], h: i16, now: u32) {
+    begin_all(h, now);
+    frame_hits(tr);
+    d().ready = true;
+}
+
+#[inline(always)]
+fn frame_hits(tr: &[(i16, i16); su::NCOL]) {
     let Some(mut p) = pen(true) else {
         return;
     };
@@ -492,7 +636,10 @@ const DPO_A: [u8; 60] = [
 /// applied) over the graph fill, `DPO_A`; true: the heat ramp (blue .. white),
 /// each step between two of its colours blended.
 #[inline(never)] // .cold (link-native.x): per frame / flush, never with a stream
-pub fn colours(trace: Color, heat: bool) -> [Color; NLV] {
+pub fn colours(trace: Color, heat: bool, all: bool) -> [Color; NLV] {
+    if all {
+        return [trace; NLV];
+    }
     let mut t = [su::C_FILL; NLV];
     // Blue, azure, cyan, green, yellow, orange, pale yellow, white (owner
     // 2026-11-20: less red, white on top).
@@ -609,7 +756,7 @@ mod tests {
 
     #[test]
     fn fast_loops_match_plain() {
-        let mk = || Dpo { cnt: core::ptr::null_mut(), gen: 0, dirty: [(0, 0); su::NCOL], any: false, t_fade: 0, t_hit: 0, w: W, h: 281, rng: 7, fed: false };
+        let mk = || Dpo { cnt: core::ptr::null_mut(), gen: 0, dirty: [(0, 0); su::NCOL], any: false, t_fade: 0, t_hit: 0, w: W, h: 281, all: false, shown: 0, filling: 1, ready: false, rng: 7, fed: false };
         let (mut rs, mut rm) = (mk(), std::vec![0u8; BYTES]);
         let m = cells().unwrap();
         let s = d();
