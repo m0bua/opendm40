@@ -160,7 +160,6 @@ impl App {
                 let axis = hit.then_some(if self.sp.last_h { Axis::H } else { Axis::V });
                 let item = if self.sp.last_h { self.sp.sel_h } else { self.sp.sel_v };
                 let s = self.scope.s;
-                self.sp.hpos_rem = 0;
                 if matches!(axis, Some(Axis::H)) && item == 0 && s.run && self.scope.status == 0 {
                     self.sp.wait_cache = true;
                 }
@@ -176,6 +175,7 @@ impl App {
                     cur: self.cur,
                     anchor: self.scope.anchor(),
                     pan: 0,
+                    vpan: 0,
                     axis,
                     item,
                     prev,
@@ -355,13 +355,15 @@ impl App {
                 }
             }
             t.moving = true;
-            // Hold the acquisition from the first move: no frame (paint,
-            // measurements) between the finger and the marker (owner
-            // 2026-10-25: the level drag lagged). The release applies /
-            // refreshes as for any drag.
-            // WAIT pans use the SRAM record history and keep the scope
-            // polling so the trace continues to advance under the finger.
-            self.sp.frozen = !(self.sp.wait_cache && t.axis == Some(Axis::H) && t.item == 0);
+            // Keep the last frame stable for position / level previews. A
+            // horizontal RUN drag is a display-only pan, so new acquisitions
+            // continue under the finger. WAIT pans also keep polling.
+            let live_pan = t.snap.run
+                && !self.scope.rolling()
+                && t.axis == Some(Axis::H)
+                && t.item == 0;
+            let live_vpan = t.snap.run && t.axis == Some(Axis::V) && t.item == 0;
+            self.sp.frozen = !(live_pan || live_vpan || (self.sp.wait_cache && t.axis == Some(Axis::H) && t.item == 0));
         }
         // In graph columns (the wide graph: screen px over 1.23 columns).
         let (mut dx, mut dy) = (su::lcol(p.x as i16) as i32 - su::lcol(t.applied.x as i16) as i32, p.y as i32 - t.applied.y as i32);
@@ -380,6 +382,8 @@ impl App {
     }
 
     /// Vertical move of level item `id` by `dy` px.
+    #[inline(never)]
+    #[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
     pub(super) fn sp_move_v(&mut self, dy: i32, id: u8) {
         let Some(mut t) = self.sp.touch else { return };
         // Pixels -> rows (combined view: the graph is shorter than 280 rows).
@@ -400,6 +404,14 @@ impl App {
         let mut st = self.scope.s;
         match id {
             0 => {
+                if t.snap.run {
+                    let p = (t.snap.pos + t.vpan + rows).clamp(-392, 392);
+                    t.vpan = p - t.snap.pos;
+                    self.sp.touch = Some(t);
+                    self.sp_code(3);
+                    self.sp_render();
+                    return;
+                }
                 // CH1 position; the trigger row moves with it (same voltage;
                 // not with source DMM, whose level is on CH2's scale).
                 let p = (st.pos + rows).clamp(-392, 392);
@@ -471,7 +483,7 @@ impl App {
                     return; // roll: the trigger items are not draggable
                 }
                 self.sp_code(2);
-                if !self.scope.s.run || self.sp.wait_cache {
+                if !t.snap.run || self.sp.wait_cache {
                     // Stopped / WAIT cache: pan the held trace (applied on release).
                     if let Some(mut t) = self.sp.touch {
                         if self.sp.wait_cache || t.anchor.is_some() {
@@ -483,13 +495,13 @@ impl App {
                     }
                     return;
                 }
-                let mut st = self.scope.s;
-                // Engine columns of the px moved, the remainder kept.
-                let n = dx * scope::COLS as i32 + self.sp.hpos_rem;
-                let (e, r) = (n.div_euclid(su::GW as i32), n.rem_euclid(su::GW as i32));
-                self.sp.hpos_rem = r;
-                st.hpos = (st.hpos + e).clamp(0, scope::COLS as i32);
-                self.sp_preview(st);
+                // RUN: move only the view over each new frame. Keep the
+                // acquisition's hpos unchanged until release; applying it per
+                // move would repeatedly abort / re-arm trigger captures.
+                if let Some(t) = self.sp.touch.as_mut() {
+                    t.pan += dx;
+                }
+                self.sp_render();
             }
             1 if self.sp.math.on && self.sp.math.mode == 5 => {
                 // FFT centre (stock: centre -= dx, the spectrum follows the
@@ -514,6 +526,17 @@ impl App {
         if let Some(t) = self.sp.touch.as_mut() {
             t.code = c;
         }
+    }
+
+    /// Commit the live CH1 position preview and its linked level markers.
+    pub(super) fn sp_live_vpan_settings(&self, t: Touch, s: &mut scope::Settings) {
+        let pos = (t.snap.pos + t.vpan).clamp(-392, 392);
+        let d = pos - t.snap.pos;
+        s.pos = pos;
+        if t.snap.tsrc != scope::TSRC_CH2 {
+            s.trig_row = (t.snap.trig_row + d).clamp(-10, 290);
+        }
+        s.runt_row = (t.snap.runt_row + d).clamp(-10, 290);
     }
 
     /// Drag preview of position settings: no hardware, no acquisition
@@ -548,11 +571,23 @@ impl App {
             let v = matches!(t.code, 1 | 3 | 5 | 6 | 8 | 15 | 16) as u8;
             self.gest_log[i] = (t.code, v, t.travel.clamp(-999, 999) as i16, now.saturating_sub(t.t0).min(9999) as u16);
         }
-        if self.sp.frozen || (self.sp.wait_cache && t.moving && t.axis == Some(Axis::H) && t.item == 0) {
+        let live_pan = t.snap.run
+            && !self.scope.rolling()
+            && t.moving
+            && t.axis == Some(Axis::H)
+            && t.item == 0
+            && t.pan != 0;
+        let live_vpan = t.snap.run && t.moving && t.axis == Some(Axis::V) && t.item == 0 && t.vpan != 0;
+        if self.sp.frozen || live_pan || live_vpan || (self.sp.wait_cache && t.moving && t.axis == Some(Axis::H) && t.item == 0) {
             self.sp.frozen = false;
-            let s = self.scope.s;
+            let mut s = self.scope.s;
             if self.sp.wait_cache && t.pan != 0 {
                 self.sp.wait_pan += su::eng_dx(t.pan);
+            } else if live_pan {
+                let wanted = (t.snap.hpos + su::eng_dx(t.pan)).clamp(0, scope::COLS as i32);
+                s.hpos = self.scope.live_pan_hpos(wanted);
+            } else if live_vpan {
+                self.sp_live_vpan_settings(t, &mut s);
             } else if !s.run && t.pan != 0 {
                 if let Some(a) = t.anchor {
                     self.scope.pan_from(a, su::eng_dx(t.pan));
@@ -797,13 +832,25 @@ impl App {
         if self.sp.pinch.is_some() {
             self.sp_pinch_end(false, now);
         }
-        let held = core::mem::replace(&mut self.sp.frozen, false);
+        let live_pan = self.sp.touch.is_some_and(|t| {
+            t.snap.run && !self.scope.rolling() && t.moving
+                && t.axis == Some(Axis::H) && t.item == 0 && t.pan != 0
+        });
+        let live_vpan = self.sp.touch.is_some_and(|t| {
+            t.snap.run && t.moving && t.axis == Some(Axis::V) && t.item == 0 && t.vpan != 0
+        });
+        let held = core::mem::replace(&mut self.sp.frozen, false) || live_pan || live_vpan;
         if let Some(t) = self.sp.touch.take() {
             if held {
-                let s = self.scope.s;
+                let mut s = self.scope.s;
                 if self.sp.wait_cache && t.pan != 0 {
                     self.sp.wait_pan += su::eng_dx(t.pan);
                     self.sp_render();
+                } else if live_pan {
+                    let wanted = (t.snap.hpos + su::eng_dx(t.pan)).clamp(0, scope::COLS as i32);
+                    s.hpos = self.scope.live_pan_hpos(wanted);
+                } else if live_vpan {
+                    self.sp_live_vpan_settings(t, &mut s);
                 } else if !s.run && t.pan != 0 {
                     if let Some(a) = t.anchor {
                         self.scope.pan_from(a, su::eng_dx(t.pan));

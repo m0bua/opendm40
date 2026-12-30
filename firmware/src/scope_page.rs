@@ -35,11 +35,11 @@
 //!   the math popup; DMM held: the Wave view) and zoom in / out magnifiers;
 //! * no page swipe (MENU leaves the page) unless Settings "Scope swipes" is
 //!   on (swipes that start outside the graph area: top bar, panel);
-//! Responsiveness (owner, 2026-10-13: "dragging the trace lags"): while a
-//! drag is active the acquisition is not polled (no new frames, no restart
-//! per event); each event re-renders the frame already shown from its
-//! cached column rows, shifted / scaled (Graph::flush repaints only the rows
-//! that change); the settings reach the hardware once, on release.
+//! Responsiveness (owner, 2026-10-13: "dragging the trace lags"): position /
+//! level previews hold acquisition and re-render the shown frame; a live
+//! horizontal trigger drag instead keeps acquiring and pans each fresh frame
+//! in the display until its final hpos is applied on release. Other settings
+//! reach hardware once, on release.
 //! Pinch: horizontal = timebase, vertical = V/div, 1-2-5 steps, a value
 //! bubble and a scaled preview of the shown frame; applied on release.
 //! AUTO (autoset) follows the stock AUTO-set (scope_gen_ui_v2_6.h sec. 4)
@@ -125,6 +125,8 @@ pub(super) struct Touch {
     /// pan so far (px).
     anchor: Option<usize>,
     pan: i32,
+    /// Live CH1 vertical-position preview, in graph rows.
+    vpan: i32,
     /// The drag's axis (kept until the release): a grabbed marker's own
     /// axis from the press, else decided by the first AXIS_PX of travel.
     axis: Option<Axis>,
@@ -202,6 +204,8 @@ struct Cache {
     ps_a: [(i16, i16); su::NCOL],
     ps_b: [(i16, i16); su::NCOL],
     ps_t: u64,
+    /// `seg` + the persistence rows temporarily hold a stable pan span.
+    pan_valid: bool,
     /// A fresh frame for `sp_render` (the digital phosphor counts it once).
     fresh: bool,
 }
@@ -222,6 +226,7 @@ static mut CACHE: Cache = Cache {
     ps_a: [su::EMPTY; su::NCOL],
     ps_b: [su::EMPTY; su::NCOL],
     ps_t: 0,
+    pan_valid: false,
     fresh: false,
 };
 
@@ -258,6 +263,7 @@ pub(super) fn sp_init() {
     c.tb = 13;
     c.ps_t = 0;
     c.fresh = false;
+    c.pan_valid = false;
     su::init();
     crate::scope_ch2::init();
 }
@@ -369,9 +375,6 @@ pub(super) struct Sp {
     pub guide_until: u64,
     pub touch: Option<Touch>,
     pub pinch: Option<Pinch>,
-    /// A trigger-position drag's remainder (graph px x scope::COLS not yet
-    /// a whole engine column; the graph has su::GW px per COLS columns).
-    hpos_rem: i32,
     pub swipes: bool,
     /// The wide graph (the panel hidden by a swipe; su::wide).
     pub wide: bool,
@@ -487,7 +490,6 @@ impl Sp {
             guide_until: 0,
             touch: None,
             pinch: None,
-            hpos_rem: 0,
             swipes: false,
             wide: false,
             edge_x0: None,
@@ -616,18 +618,102 @@ fn dpo_screen(w: &crate::pack10::Codes, n: usize, at: (f32, f32), end: i32, hire
 /// (Graph column j shows the engine columns from j * ENG_PER_COL.)
 #[cfg_attr(target_os = "none", optimize(speed))]
 fn preview_cols(c: &Cache, j: i32, hpos: i32, kx: f32) -> (i32, i32) {
+    preview_cols_from(j, c.hpos, hpos, kx)
+}
+
+/// As `preview_cols`, where the rows were already re-windowed from a record
+/// centred on `from_hpos` (a live drag's per-frame expanded bounds).
+#[cfg_attr(target_os = "none", optimize(speed))]
+fn preview_cols_from(j: i32, from_hpos: i32, hpos: i32, kx: f32) -> (i32, i32) {
     let (s0, s1) = if kx == 1.0 && su::GW as usize == scope::COLS {
-        let s = j - (hpos - c.hpos);
+        let s = j - (hpos - from_hpos);
         (s, s + 1)
     } else {
         let (ja, jb) = if su::GW as usize == scope::COLS { (j as f32, (j + 1) as f32) } else { (j as f32 * su::ENG_PER_COL, (j + 1) as f32 * su::ENG_PER_COL) };
-        let a = c.hpos as f32 + (ja - hpos as f32) / kx;
-        let b = c.hpos as f32 + (jb - hpos as f32) / kx;
+        let a = from_hpos as f32 + (ja - hpos as f32) / kx;
+        let b = from_hpos as f32 + (jb - hpos as f32) / kx;
         let fl = |v: f32| if v >= 0.0 || v == (v as i32) as f32 { v as i32 } else { v as i32 - 1 };
         let (a, b) = (fl(a), (-fl(-b)).max(fl(a) + 1));
         (a, b)
     };
     (s0.clamp(0, scope::COLS as i32), s1.clamp(0, scope::COLS as i32))
+}
+
+/// Copy the two-screen span that covers every possible trigger position into
+/// stable row storage before the next acquisition writes over the record.
+#[inline(never)]
+#[cfg_attr(target_os = "none", optimize(speed))]
+fn pan_put(c: &mut Cache, i: usize, v: (i16, i16)) {
+    if i < scope::COLS {
+        c.seg[i] = v;
+    } else {
+        let j = i - scope::COLS;
+        if j < su::NCOL { c.ps_a[j] = v; } else { c.ps_b[j - su::NCOL] = v; }
+    }
+}
+
+fn pan_get(c: &Cache, i: usize) -> (i16, i16) {
+    if i < scope::COLS { c.seg[i] } else {
+        let j = i - scope::COLS;
+        if j < su::NCOL { c.ps_a[j] } else { c.ps_b[j - su::NCOL] }
+    }
+}
+
+#[inline(never)]
+fn pan_rows(data: crate::pack10::Codes, anchor: usize, screen: usize, r0: f32, slope: f32, hires: bool, c: &mut Cache) {
+    const _: () = assert!(su::NCOL * 2 >= scope::COLS);
+    let n = data.len();
+    let row = |code: f32| -> i32 { (r0 + slope * code) as i32 };
+    let mut prev = None;
+    for i in 0..scope::COLS * 2 {
+        let start = anchor as i64 - screen as i64;
+        let lo = start + i as i64 * screen as i64 / scope::COLS as i64;
+        let hi = start + (i + 1) as i64 * screen as i64 / scope::COLS as i64;
+        if hi <= 0 || lo >= n as i64 {
+            pan_put(c, i, su::EMPTY);
+            prev = None;
+            continue;
+        }
+        if screen < scope::COLS {
+            if n < 2 {
+                pan_put(c, i, su::EMPTY);
+                continue;
+            }
+            let p = (lo + hi) as f32 * 0.5;
+            let p = p.fclamp(0.0, (n - 1) as f32);
+            let r = row(crate::sinc::at(&data, p));
+            let (mut lo, mut hi) = (r, r);
+            if let Some((pa, pb)) = prev {
+                lo = lo.min(pb);
+                hi = hi.max(pa);
+            }
+            prev = Some((r, r));
+            pan_put(c, i, (lo.clamp(-30000, 30000) as i16, hi.clamp(-30000, 30000) as i16));
+            continue;
+        }
+        let sample_lo = lo.clamp(0, n as i64) as usize;
+        let sample_hi = hi.clamp(0, n as i64) as usize;
+        if sample_lo >= sample_hi {
+            pan_put(c, i, su::EMPTY);
+            prev = None;
+            continue;
+        }
+        let (lo, hi) = if hires && sample_hi - sample_lo >= 2 {
+            let r = row(data.mean(sample_lo, sample_hi));
+            (r, r)
+        } else {
+            let (lo, hi) = data.min_max(sample_lo, sample_hi);
+            (row(lo as f32), row(hi as f32))
+        };
+        let (lo, hi) = (lo.min(hi), lo.max(hi));
+        let (mut draw_lo, mut draw_hi) = (lo, hi);
+        if let Some((pa, pb)) = prev {
+            draw_lo = draw_lo.min(pb);
+            draw_hi = draw_hi.max(pa);
+        }
+        prev = Some((lo, hi));
+        pan_put(c, i, (draw_lo.clamp(-30000, 30000) as i16, draw_hi.clamp(-30000, 30000) as i16));
+    }
 }
 
 /// Rows of the frame (13 + 280-row model) a pinch / pan preview maps: the
@@ -655,6 +741,21 @@ fn preview_rows(c: &Cache, seg: &[(i16, i16); scope::COLS], cols: (i32, i32), d_
             (zr + (r - z0) as f32 * ky) as i32
         }
     };
+    let (a, b) = (map(lo), map(hi));
+    (a.min(b).clamp(-30000, 30000) as i16, a.max(b).clamp(-30000, 30000) as i16)
+}
+
+/// Preview rows from the temporarily expanded two-screen span in `seg` and
+/// the persistence arrays, starting at `offset` for the requested window.
+#[cfg_attr(target_os = "none", optimize(speed))]
+fn preview_pan_rows(c: &Cache, offset: usize, cols: (i32, i32), d_pos: i32, ky: f32, zr: f32) -> (i16, i16) {
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+    for i in cols.0.max(0) as usize..cols.1.max(0) as usize {
+        let (a, b) = pan_get(c, offset + i);
+        if a <= b { lo = lo.min(a as i32); hi = hi.max(b as i32); }
+    }
+    if lo > hi { return su::EMPTY; }
+    let map = |r: i32| if ky == 1.0 { r + d_pos } else { (zr + (r - 140 - c.pos) as f32 * ky) as i32 };
     let (a, b) = (map(lo), map(hi));
     (a.min(b).clamp(-30000, 30000) as i16, a.max(b).clamp(-30000, 30000) as i16)
 }
@@ -695,6 +796,11 @@ impl App {
     pub(super) fn sp_model(&self, now: u64) -> Model {
         let s = &self.scope.s;
         let sp = &self.sp;
+        let vpan = sp.touch.filter(|t| {
+            t.snap.run && t.moving && t.axis == Some(Axis::V) && t.item == 0
+        }).map_or(0, |t| t.vpan);
+        let pos = (s.pos + vpan).clamp(-392, 392);
+        let vdelta = pos - s.pos;
         let status = if !s.run {
             su::ST_STOP
         } else if self.scope.rolling() {
@@ -723,12 +829,12 @@ impl App {
             vdiv: vdiv_idx(s.vidx(), s.probe),
             probe: probe_idx(s.probe) as u8,
             ac: s.ac,
-            trig_row: s.trig_row as i16,
+            trig_row: (s.trig_row + if s.tsrc == scope::TSRC_CH2 { 0 } else { vdelta }).clamp(-10, 290) as i16,
             trig_v: if s.tsrc == scope::TSRC_CH2 && !wave { self.scope.ch2_level() } else { self.scope.trig_volts() },
             trig_a: crate::scope_ch2::store().scale().amps,
             rising: s.rising,
             trig_px: su::col_of_eng(view_hpos) as i16,
-            pos: s.pos as i16,
+            pos: pos as i16,
             colour: sp.colour,
             bright: sp.bright,
             grid: sp.grid,
@@ -760,7 +866,7 @@ impl App {
             math_scale: self.math_scale(),
             fft_hz: sp.fft_hz,
             fft: sp.fft_view,
-            runt_row: (s.ttype == crate::trigsoft::RUNT).then_some(s.runt_row as i16),
+            runt_row: (s.ttype == crate::trigsoft::RUNT).then_some((s.runt_row + vdelta).clamp(-10, 290) as i16),
             cur_tab: 0,
             // The source badge on the Scope page of builds with the stream
             // ISR (none in the combined view, none without: the stock page).
@@ -828,7 +934,25 @@ impl App {
     /// Leaving the scope views: a drag / pinch in flight is ended (its
     /// settings applied, the acquisition no longer held), popups close.
     pub(super) fn sp_leave(&mut self, now: u64) {
-        let held = self.sp.frozen || self.sp.pinch.is_some();
+        let live_pan = self.sp.touch.is_some_and(|t| {
+            t.snap.run && !self.scope.rolling() && t.moving
+                && t.axis == Some(Axis::H) && t.item == 0 && t.pan != 0
+        });
+        let live_vpan = self.sp.touch.is_some_and(|t| {
+            t.snap.run && t.moving && t.axis == Some(Axis::V) && t.item == 0 && t.vpan != 0
+        });
+        let held = self.sp.frozen || self.sp.pinch.is_some() || live_pan || live_vpan;
+        let mut s = self.scope.s;
+        if live_pan {
+            if let Some(t) = self.sp.touch {
+                let wanted = (t.snap.hpos + su::eng_dx(t.pan)).clamp(0, scope::COLS as i32);
+                s.hpos = self.scope.live_pan_hpos(wanted);
+            }
+        } else if live_vpan {
+            if let Some(t) = self.sp.touch {
+                self.sp_live_vpan_settings(t, &mut s);
+            }
+        }
         self.sp.frozen = false;
         self.sp.touch = None;
         self.sp.pinch = None;
@@ -839,7 +963,6 @@ impl App {
         self.sp.slider = None;
         self.sp.list = None;
         if held {
-            let s = self.scope.s;
             self.scope.apply(s, now);
         }
         // A running AUTO-set ends with the page (review 7389e8a L2: it went
@@ -1086,6 +1209,9 @@ impl App {
         }
         let c = cache();
         let s = self.scope.s;
+        let live_pan = self.sp.touch.is_some_and(|t| {
+            t.snap.run && t.moving && t.axis == Some(Axis::H) && t.item == 0 && !self.sp.wait_cache
+        });
         // A new frame is based on the new trigger position itself; discard
         // the offset used to preview that setting over the previous frame.
         if self.sp.wait_cache && s.hpos != c.hpos {
@@ -1094,7 +1220,7 @@ impl App {
         // Persistence: the previous frame joins the current layer (stock
         // 4.3); layers swap every period; off in roll and STOP.
         // Persist DPO / HOT (4 / 5): no layers (the digital phosphor, sp_render).
-        let pm = if self.scope.rolling() || !s.run || self.sp.persist >= 4 { 0 } else { self.sp.persist as usize };
+        let pm = if live_pan || c.pan_valid || self.scope.rolling() || !s.run || self.sp.persist >= 4 { 0 } else { self.sp.persist as usize };
         if pm == 0 {
             c.ps_a = [su::EMPTY; su::NCOL];
             c.ps_b = [su::EMPTY; su::NCOL];
@@ -1196,6 +1322,16 @@ impl App {
         c.hpos = s.hpos;
         c.range = s.vidx();
         c.tb = s.tb;
+        if live_pan {
+            if let Some((record, anchor, screen)) = self.scope.live_pan_record() {
+                pan_rows(record, anchor, screen, r0, slope, self.sp.hires, c);
+                c.pan_valid = true;
+            } else {
+                c.pan_valid = false;
+            }
+        } else {
+            c.pan_valid = false;
+        }
         // The digital phosphor is shown: the record's other triggered
         // screens too (a rare event shows at once).
         if su::graph().dpo != 0 && f.cols.is_none() && n >= scope::COLS {
@@ -1226,15 +1362,26 @@ impl App {
         }
         let s = &self.scope.s;
         let (ky, kx, hpos) = self.sp_view();
-        let zr = (140 + s.pos) as f32;
-        let d_pos = s.pos - c.pos;
+        let vpan = self.sp.touch.filter(|t| {
+            t.snap.run && t.moving && t.axis == Some(Axis::V) && t.item == 0
+        }).map_or(0, |t| t.vpan);
+        let pos = (s.pos + vpan).clamp(-392, 392);
+        let expanded_pan = c.pan_valid;
+        let pan_start = (scope::COLS as i32 - hpos).clamp(0, scope::COLS as i32) as usize;
+        let zr = (140 + pos) as f32;
+        let d_pos = pos - c.pos;
         let gky = if (self.scope.gen_vdiv as usize) < su::VDIV_VAL.len() { 1.0 } else { ky };
         for j in 0..su::NCOL {
             let fy = |(a, b): (i16, i16)| if a > b { su::EMPTY } else { (su::trace_fy(h, a as i32), su::trace_fy(h, b as i32)) };
             let cols = preview_cols(c, j as i32, hpos, kx);
-            g.tr[j] = fy(if self.sp.wait_cache && self.sp.wait_hist_valid {
+            let ch1_cols = if expanded_pan { preview_cols_from(j as i32, hpos, hpos, kx) } else { cols };
+            g.tr[j] = fy(if expanded_pan {
+                preview_pan_rows(c, pan_start, ch1_cols, d_pos, ky, zr)
+            } else if self.sp.wait_cache && self.sp.wait_hist_valid {
                 wait_history_rows(&self.sp, c, j as i32, hpos, kx, d_pos, ky, zr)
-            } else { preview_rows(c, &c.seg, cols, d_pos, ky, zr) });
+            } else {
+                preview_rows(c, &c.seg, ch1_cols, d_pos, ky, zr)
+            });
             // The GEN trace keeps CH1's zero row, on CH1's scale until its
             // own V/div is set; CH2 on its own (only the time axis moves).
             // Owner 2026-11-01: both vanished while a stopped record was
@@ -1243,7 +1390,7 @@ impl App {
             g.c2[j] = fy(preview_rows(c, &c.c2seg, cols, (self.ch2.pos - c.c2pos) as i32, 1.0, 0.0));
             let (pa, pb) = (c.ps_a[j], c.ps_b[j]);
             let (lo, hi) = (pa.0.min(pb.0), pa.1.max(pb.1));
-            g.ps[j] = if lo > hi || d_pos != 0 || hpos != c.hpos || ky != 1.0 || kx != 1.0 {
+            g.ps[j] = if expanded_pan || lo > hi || d_pos != 0 || hpos != c.hpos || ky != 1.0 || kx != 1.0 {
                 su::EMPTY
             } else {
                 (su::trace_fy(h, lo as i32), su::trace_fy(h, hi as i32))
@@ -1302,8 +1449,15 @@ impl App {
         };
         // A stopped pan moves the record under the trigger column.
         let pan = su::eng_dx(self.sp.touch.map_or(0, |t| t.pan));
+        let live_pan = self.sp.touch.is_some_and(|t| {
+            t.snap.run && t.moving && t.axis == Some(Axis::H) && t.item == 0 && !self.sp.wait_cache
+        });
         let hpos = if self.sp.wait_cache {
             c.hpos + self.sp.wait_pan + pan
+        } else if live_pan {
+            self.scope.live_pan_hpos((self.sp.touch.map_or(s.hpos, |t| t.snap.hpos) + pan).clamp(0, scope::COLS as i32))
+        } else if c.pan_valid {
+            s.hpos
         } else if s.run {
             s.hpos
         } else {

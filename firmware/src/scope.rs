@@ -1481,6 +1481,39 @@ impl Scope {
         self.rec_view()
     }
 
+    /// The record's sample that corresponds to its trigger column. An
+    /// untriggered frame uses the trigger position implied by its centre.
+    fn live_pan_anchor(&self) -> Option<usize> {
+        if !self.stored_valid || self.screen < 2 || self.stored_len < self.screen {
+            return None;
+        }
+        Some(self.stored_trig.unwrap_or_else(|| {
+            self.stored_anchor.saturating_sub(self.screen / 2)
+                .saturating_add(self.screen * self.stored_s.hpos.clamp(0, COLS as i32) as usize / COLS)
+        }))
+    }
+
+    /// The stable record span used to refresh the scope page's expanded pan
+    /// cache at the end of a capture, before the next acquisition overwrites it.
+    pub fn live_pan_record(&self) -> Option<(Codes, usize, usize)> {
+        let anchor = self.live_pan_anchor()?;
+        Some((self.rec_view(), anchor, self.screen))
+    }
+
+    /// Clamp a live pan so the trigger remains inside the available record
+    /// window; the renderer uses this same value for its marker and trace.
+    pub fn live_pan_hpos(&self, hpos: i32) -> i32 {
+        let len = self.stored_len;
+        let screen = self.screen;
+        let Some(anchor) = self.live_pan_anchor() else { return hpos.clamp(0, COLS as i32) };
+        let max_start = len - screen;
+        let min_pre = anchor.saturating_sub(max_start);
+        let max_pre = anchor.min(screen);
+        let requested = screen * hpos.clamp(0, COLS as i32) as usize / COLS;
+        let pre = requested.clamp(min_pre, max_pre);
+        ((pre * COLS + screen / 2) / screen) as i32
+    }
+
     /// The running capture uses the short comparator ring. Its tail is safe
     /// for the WAIT viewer's compact history while this is true.
     pub fn wait_history_ok(&self) -> bool {

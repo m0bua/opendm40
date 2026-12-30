@@ -1857,9 +1857,9 @@ impl App {
         }
         // The protocol decoder: a slice of a record decode (app_decode.rs).
         self.dec_step();
-        // Drag / pinch on the scope page: no new frames and no acquisition
-        // restart while the finger moves the shown frame (scope_page.rs);
-        // only the page diff repaint.
+        // Position / level drag previews and pinches hold frame polling. A
+        // live horizontal trigger drag keeps polling and pans each fresh frame
+        // in the display (scope_page.rs).
         let page = self.sp_on() && can_draw && !self.redraw && self.overlay.is_none();
         let covered = self.sp.covered();
         crate::scope_ui::set_flush_short(self.view == View::DmmScope);
