@@ -931,6 +931,10 @@ impl App {
         if self.sp.persist == 2 {
             crate::scope_dpo::trace_clear();
             crate::scope_dpo::discard();
+            // A scope frame can arrive after leaving this page and leave its
+            // one-shot cache flag set. Do not capture that off-page frame as
+            // the first FADE trace when the page is opened again.
+            cache().fresh = false;
             let graph = su::graph();
             graph.fade_now = now as u32;
             graph.clear();
