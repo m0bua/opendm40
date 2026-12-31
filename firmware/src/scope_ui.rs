@@ -2074,6 +2074,10 @@ pub struct Graph {
     /// 3 ALL (solid batch of captured CH1 traces).
     pub dpo: u8,
     d_dpo: u8,
+    /// FADE vector persistence (curve colour fades by age).
+    pub fade: u8,
+    pub fade_now: u32,
+    d_fade: u8,
 }
 
 /// Device: a flush that only moves traces (decoration and holes unchanged:
@@ -2143,6 +2147,9 @@ static mut GRAPH: Graph = Graph {
     part: false,
     dpo: 0,
     d_dpo: 0,
+    fade: 0,
+    fade_now: 0,
+    d_fade: 0,
 };
 
 /// Graph hole slots (`Graph::set_hole_at`): the pinch bubble, the timebase
@@ -2193,6 +2200,9 @@ pub fn init() {
     g.next = 0;
     g.dpo = 0;
     g.d_dpo = 0;
+    g.fade = 0;
+    g.fade_now = 0;
+    g.d_fade = 0;
     init_shown();
 }
 
@@ -2431,6 +2441,7 @@ impl Graph {
         self.ma = [EMPTY; NCOL];
         self.gn = [EMPTY; NCOL];
         self.c2 = [EMPTY; NCOL];
+        self.fade = 0;
     }
 
     /// Bring the panel up to date with `tr` / `ps` / `ma` and the model's
@@ -2443,23 +2454,25 @@ impl Graph {
             self.tr = [EMPTY; NCOL];
             self.ps = [EMPTY; NCOL];
             self.dpo = 0;
+            self.fade = 0;
         }
         let dm = self.dpo;
-        if dm == 0 && crate::scope_dpo::any() {
+        let fade = self.fade;
+        if dm == 0 && fade == 0 && crate::scope_dpo::any() {
             crate::scope_dpo::discard();
         }
         self.deco = Deco::of(m);
         let d = self.deco;
         let o = self.d_deco;
         // Nothing changed (most main-loop passes): no per-column work.
-        if self.valid && d == o && self.holes == self.d_holes && same(&self.tr, &self.d_tr) && same(&self.ps, &self.d_ps) && same(&self.ma, &self.d_ma) && same(&self.gn, &self.d_gn) && same(&self.c2, &self.d_c2) && dm == self.d_dpo && !crate::scope_dpo::any() {
+        if self.valid && d == o && self.holes == self.d_holes && same(&self.tr, &self.d_tr) && same(&self.ps, &self.d_ps) && same(&self.ma, &self.d_ma) && same(&self.gn, &self.d_gn) && same(&self.c2, &self.d_c2) && dm == self.d_dpo && fade == self.d_fade && !crate::scope_dpo::any() {
             self.px = 0;
             self.part = false;
             #[cfg(all(target_os = "none", feature = "dbg-prof"))]
             crate::prof::add(crate::prof::FLPRE, cycles().wrapping_sub(tf0));
             return;
         }
-        let full = !self.valid || d.grid != o.grid || d.trace != o.trace || d.half != o.half || d.math != o.math || d.top != o.top || d.fh != o.fh || dm != self.d_dpo;
+        let full = !self.valid || d.grid != o.grid || d.trace != o.trace || d.half != o.half || d.math != o.math || d.top != o.top || d.fh != o.fh || dm != self.d_dpo || fade != self.d_fade;
         // The phosphor's count -> colour table and a pixel's colour from it.
         let dcol = if dm != 0 {
             crate::scope_dpo::colours(d.trace, dm == 2, dm == 3)
@@ -2474,6 +2487,12 @@ impl Graph {
             if k == 0 { None } else { Some(dcol[k as usize]) }
         };
         let h = d.fh;
+        let fade_alphas = if fade != 0 {
+            crate::scope_dpo::trace_alphas(fade, self.fade_now)
+        } else {
+            [0; crate::scope_dpo::TRACE_SLOTS]
+        };
+        let no_fade = [C_FILL; crate::scope_dpo::ROWS];
         let mut minks = [MarkInk::NONE; NGRAPH];
         for (i, mk) in d.marks.iter().enumerate() {
             minks[i] = MarkInk::of(mk);
@@ -2505,7 +2524,7 @@ impl Graph {
         // the topmost last), math, trace, persistence, the vertical line of
         // the column (`vcol`), horizontal lines, grid (`cm`: col_classes).
         type Rows = ((i16, i16), (i16, i16), (i16, i16), (i16, i16), (i16, i16));
-        let pix = |fx: i16, sx: i16, fy: i16, (tr, ps, ma, c2, gn): Rows, vcol: Option<Color>, mcol: &[usize], cm: u8| -> Color {
+        let pix = |fx: i16, sx: i16, fy: i16, (tr, ps, ma, c2, gn): Rows, vcol: Option<Color>, mcol: &[usize], cm: u8, faded: &[Color; crate::scope_dpo::ROWS]| -> Color {
             let sy = d.top + fy;
             for &mi in mcol.iter().rev() {
                 if let Some(c) = minks[mi].at(sx, sy, C_FILL) {
@@ -2527,7 +2546,10 @@ impl Graph {
             if let Some(c) = dpx(fx, fy) {
                 return c;
             }
-            if fy >= ps.0 && fy <= ps.1 {
+            if fade != 0 && (fy as usize) < faded.len() && faded[fy as usize] != C_FILL {
+                return faded[fy as usize];
+            }
+            if fade == 0 && fy >= ps.0 && fy <= ps.1 {
                 return d.half;
             }
             if let Some(c) = vcol {
@@ -2579,7 +2601,7 @@ impl Graph {
         // A full graph in a strip pass (lcd.rs "strip rendering"): row by
         // row, the strip's rows only (the row loop below), instead of 399
         // column windows per strip.
-        let band = if full && lcd::in_strip() {
+        let band = if full && fade == 0 && lcd::in_strip() {
             Some(lcd::clip_rows(d.top + 1, d.top + h - 2).map_or((1, 0), |(a, b)| (a - d.top, b - d.top)))
         } else {
             None
@@ -2605,7 +2627,7 @@ impl Graph {
             }
             let fx = i as i16 + 1;
             // The phosphor's changed cells (taken: a full column covers them).
-            let dsp = if dm != 0 { crate::scope_dpo::take(i) } else { None };
+            let dsp = if dm != 0 || fade != 0 { crate::scope_dpo::take(i) } else { None };
             // Nothing of this column changed (the common case between two
             // frames): no spans, holes or markers (owner 2026-11-21, scope
             // speed: the per-column work of the unchanged columns was most
@@ -2678,6 +2700,10 @@ impl Graph {
                 }
             }
             let (tr, ps, ma, c2, gn) = (self.tr[i], self.ps[i], self.ma[i], self.c2[i], self.gn[i]);
+            let mut faded = [C_FILL; crate::scope_dpo::ROWS];
+            if fade != 0 {
+                crate::scope_dpo::trace_colors(i, &fade_alphas, d.trace, &mut faded);
+            }
             // The rows any of them reaches (none: past the last).
             let (mut olo, mut ohi) = (i16::MAX, i16::MIN);
             for r in [tr, ps, ma, c2, gn] {
@@ -2761,7 +2787,7 @@ impl Graph {
                         let over = fy >= olo && fy <= ohi;
                         let k = if dm != 0 { lv[fy as usize] as usize } else { 0 };
                         lcd::data_panel(if nm > 0 || rc & R_LINE != 0 {
-                            pix(fx, sx, fy, (tr, ps, ma, c2, gn), vcol, &mcol[..nm], cm)
+                            pix(fx, sx, fy, (tr, ps, ma, c2, gn), vcol, &mcol[..nm], cm, &faded)
                         } else if over && fy >= ma.0 && fy <= ma.1 {
                             d.math
                         } else if over && fy >= tr.0 && fy <= tr.1 {
@@ -2772,7 +2798,9 @@ impl Graph {
                             c_gn()
                         } else if k != 0 {
                             dcol[k]
-                        } else if over && fy >= ps.0 && fy <= ps.1 {
+                        } else if fade != 0 && faded[fy as usize] != C_FILL {
+                            faded[fy as usize]
+                        } else if fade == 0 && over && fy >= ps.0 && fy <= ps.1 {
                             d.half
                         } else if fy & 1 == 1 && fy <= vrow {
                             vcol.unwrap_or(C_FILL)
@@ -2904,7 +2932,7 @@ impl Graph {
                                 nm += 1;
                             }
                         }
-                        pix(fx, sx, r, (self.tr[i], self.ps[i], self.ma[i], self.c2[i], self.gn[i]), if shadow { None } else { vl(&d, fx) }, &mcol[..nm], if shadow { R_CY } else { col_classes(fx) })
+                        pix(fx, sx, r, (self.tr[i], self.ps[i], self.ma[i], self.c2[i], self.gn[i]), if shadow { None } else { vl(&d, fx) }, &mcol[..nm], if shadow { R_CY } else { col_classes(fx) }, &no_fade)
                     };
                     match span.as_deref_mut() {
                         Some(sp) => sp[(sx - x) as usize] = c,
@@ -2920,6 +2948,7 @@ impl Graph {
         crate::prof::add(crate::prof::FLPOST, cycles().wrapping_sub(tf2));
         crate::scope_dpo::done();
         self.d_dpo = dm;
+        self.d_fade = fade;
         self.d_tr = self.tr;
         self.d_ps = self.ps;
         self.d_ma = self.ma;
@@ -3552,7 +3581,7 @@ pub struct PopVals {
     pub auto_trigger: bool,
     pub auto_voltage: bool,
     pub auto_time: bool,
-    /// 0 OFF 1 MIN 2 1S 3 INF.
+    /// 0 OFF 1 FILL 2 FADE 3 DPO 4 HOT 5 ALL.
     pub persist: u8,
     pub bright: u8,
     pub grid: u8,
@@ -3875,15 +3904,25 @@ pub fn draw_mf(tab: u8, v: &PopVals) {
             option_list(GT_LIST, pc, &["Off", "REF"], 44, v.ref_on as usize);
             fill_text(rect(24, 163, 72, 20), pc, C_POP_BG, sf::SC_F16, rect(24, 163, 72, 20), "Persist:", C_FILL, 1, 0);
             if crate::scope_dpo::ENABLED {
-                if (4..=5).contains(&v.persist) {
+                if (1..=5).contains(&v.persist) {
+                    rbox_text(DK_MINUS, pc, 8, C_BAR, C_POP_BG, sf::SC_F16, "-", C_WHITE);
+                    rbox_text(DK_PLUS, pc, 8, C_BAR, C_POP_BG, sf::SC_F16, "+", C_WHITE);
+                    let n = if v.persist == 5 {
+                        crate::scope_dpo::ALL_NAMES[crate::scope_dpo::all_limit() as usize]
+                    } else {
+                        crate::scope_dpo::DECAY_NAMES[(v.decay as usize).min(crate::scope_dpo::DECAY_NAMES.len() - 1)]
+                    };
+                    fill_text(DK_VALUE, pc, C_POP_BG, sf::SC_F16, DK_VALUE, n, C_FILL, 8, 0);
+                }
+                option_list(rect(24, 183, 210, 24), pc, &["OFF", "FILL", "FADE", "DPO", "HOT", "ALL"], 35, v.persist as usize);
+            } else {
+                if (1..=2).contains(&v.persist) {
                     rbox_text(DK_MINUS, pc, 8, C_BAR, C_POP_BG, sf::SC_F16, "-", C_WHITE);
                     rbox_text(DK_PLUS, pc, 8, C_BAR, C_POP_BG, sf::SC_F16, "+", C_WHITE);
                     let n = crate::scope_dpo::DECAY_NAMES[(v.decay as usize).min(crate::scope_dpo::DECAY_NAMES.len() - 1)];
                     fill_text(DK_VALUE, pc, C_POP_BG, sf::SC_F16, DK_VALUE, n, C_FILL, 8, 0);
                 }
-                option_list(rect(24, 183, 210, 24), pc, &["OFF", "MIN", "1S", "INF", "DPO", "HOT", "ALL"], 30, v.persist as usize);
-            } else {
-                option_list(rect(24, 183, 176, 24), pc, &["OFF", "MIN", "1S", "INF"], 44, v.persist as usize);
+                option_list(rect(24, 183, 176, 24), pc, &["OFF", "FILL", "FADE"], 58, v.persist as usize);
             }
             fill_text(rect(311, 163, 92, 20), pc, C_POP_BG, sf::SC_F16, rect(311, 163, 92, 20), "Cursors:", C_FILL, 1, 0);
             for (i, label) in ["X", "Y"].iter().enumerate() {
@@ -4131,11 +4170,11 @@ pub fn mf_hit(tab: u8, v: &PopVals, x: i16, y: i16) -> MfHit {
                 MfHit::Roll(i == 0)
             } else if let Some(i) = option_hit(rect(116, 81, 88, 24), 2, 44, x, y) {
                 MfHit::HiRes(i == 0)
-            } else if crate::scope_dpo::ENABLED && (4..=5).contains(&v.persist) && rect(DK_MINUS.x - 2, DK_MINUS.y - 2, DK_MINUS.w + 3, DK_MINUS.h + 3).has(x, y) {
+            } else if (if crate::scope_dpo::ENABLED { (1..=5).contains(&v.persist) } else { (1..=2).contains(&v.persist) }) && rect(DK_MINUS.x - 2, DK_MINUS.y - 2, DK_MINUS.w + 3, DK_MINUS.h + 3).has(x, y) {
                 MfHit::Decay(false)
-            } else if crate::scope_dpo::ENABLED && (4..=5).contains(&v.persist) && rect(DK_PLUS.x - 1, DK_PLUS.y - 2, DK_PLUS.w + 2, DK_PLUS.h + 3).has(x, y) {
+            } else if (if crate::scope_dpo::ENABLED { (1..=5).contains(&v.persist) } else { (1..=2).contains(&v.persist) }) && rect(DK_PLUS.x - 1, DK_PLUS.y - 2, DK_PLUS.w + 2, DK_PLUS.h + 3).has(x, y) {
                 MfHit::Decay(true)
-            } else if let Some(i) = if crate::scope_dpo::ENABLED { option_hit(rect(24, 183, 210, 24), 7, 30, x, y) } else { option_hit(rect(24, 183, 176, 24), 4, 44, x, y) } {
+            } else if let Some(i) = if crate::scope_dpo::ENABLED { option_hit(rect(24, 183, 210, 24), 6, 35, x, y) } else { option_hit(rect(24, 183, 176, 24), 3, 58, x, y) } {
                 MfHit::Persist(i)
             } else if rect(204, 75, 210, 36).has(x, y) {
                 MfHit::Bright

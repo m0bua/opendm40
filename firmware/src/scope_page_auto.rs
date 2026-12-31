@@ -437,7 +437,7 @@ impl App {
             | (self.sp.hires as u32) << 21
             // Bit 22: Display > Persist ALL (the old p[11] Scope drag bits
             // are left untouched for compatibility with previous records).
-            | ((self.sp.persist == 6) as u32) << 22;
+            | ((self.sp.persist == 5) as u32) << 22;
         p[1] = ((m.fft_off - d.fft_off) as i16 as u16 as u32) | ((m.abs_off - d.abs_off) as i16 as u16 as u32) << 16;
         p[2] = m.ctr.to_bits();
         // [3] trigger type / pulse condition / runt row - default; [4] the
@@ -460,7 +460,7 @@ impl App {
             // Bit 14: CH1 type Cur.
             | (self.sp.ch1_cur as u32) << 14
             // Bit 15: Persist DPO / HOT (p[11] bits 4..5 then 0 / 1).
-            | ((self.sp.persist >= 4) as u32) << 15
+            | ((self.sp.persist >= 3) as u32) << 15
             | ((s.runt_row - dr) as i16 as u16 as u32) << 16;
         p[4] = if s.pwidth == scope::Settings::DEFAULT.pwidth { 0 } else { s.pwidth.to_bits() };
         // [5] bits 0..15: the CH2 (DMM) trace's position (i16 rows, 0 = centre).
@@ -550,10 +550,10 @@ impl App {
             s => ((s ^ 1) + 2).min(crate::scope_dpo::DECAY_MS.len() as u8 - 1),
         };
         if p[3] >> 15 & 1 != 0 && crate::scope_dpo::ENABLED {
-            self.sp.persist = 4 + (self.sp.persist & 1);
+            self.sp.persist = 3 + (self.sp.persist & 1);
         }
         if p[0] >> 22 & 1 != 0 && crate::scope_dpo::ENABLED {
-            self.sp.persist = 6;
+            self.sp.persist = 5;
         }
         self.scope.fcnt.want = p[5] >> 27 & 1 != 0;
         self.sp.auto_trigger = p[5] >> 28 & 1 != 0;

@@ -48,12 +48,21 @@ pub const ENABLED: bool = cfg!(feature = "dpo") || cfg!(not(target_os = "none"))
 pub const NC: usize = 140;
 const PER: usize = NC / 2;
 const BYTES: usize = if ENABLED { su::NCOL * PER } else { 0 };
+/// FADE keeps complete thin screen traces in the same loaned tail used by
+/// DPO. Thirty two rows per column fit with a timestamp per trace.
+pub const TRACE_SLOTS: usize = 32;
+pub type TraceAlphas = [u8; TRACE_SLOTS];
+const TRACE_STRIDE: usize = su::NCOL * 2 + 4;
+const TRACE_BYTES: usize = TRACE_SLOTS * TRACE_STRIDE;
+const _: () = assert!(TRACE_BYTES <= BYTES);
 /// One exact 1-bit pixel map for ALL. Two maps fit in the phosphor loan:
 /// one batch is shown while the next is collected.
 const ALL_BYTES: usize = su::NCOL * (2 * NC) / 8;
 const ALL_COL_BYTES: usize = (2 * NC) / 8;
 const ALL_TOTAL: usize = 2 * ALL_BYTES;
 const _: () = assert!(su::NCOL * (2 * NC) % 8 == 0 && (2 * NC) % 8 == 0 && ALL_TOTAL <= BYTES);
+/// ALL batch sizes, plus the cumulative INF mode.
+pub const ALL_NAMES: [&str; 7] = ["2", "4", "8", "16", "32", "64", "INF"];
 /// `levels`' rows: by frame row, 0 and the two past the last cell too.
 pub const ROWS: usize = 2 * NC + 3;
 /// Colour levels (0: none; `colours`).
@@ -99,14 +108,20 @@ pub struct Dpo {
     shown: u8,
     filling: u8,
     ready: bool,
+    all_count: u8,
+    all_limit: u8,
     /// The random state (xorshift32; 0 at reset: seeded on first use).
     rng: u32,
     /// sp_frame fed this frame's hits (`fed`).
     fed: bool,
+    /// Circular vector history for FADE, stored in `cnt`.
+    trace_next: u8,
+    trace_len: u8,
+    trace_h: i16,
 }
 
 #[cfg_attr(target_os = "none", link_section = ".sram_bss")]
-static mut D: Dpo = Dpo { cnt: core::ptr::null_mut(), gen: 0, dirty: [(0, 0); su::NCOL], any: false, t_fade: 0, t_hit: 0, w: 0, h: 0, all: false, shown: 0, filling: 1, ready: false, rng: 0, fed: false };
+static mut D: Dpo = Dpo { cnt: core::ptr::null_mut(), gen: 0, dirty: [(0, 0); su::NCOL], any: false, t_fade: 0, t_hit: 0, w: 0, h: 0, all: false, shown: 0, filling: 1, ready: false, all_count: 0, all_limit: 0, rng: 0, fed: false, trace_next: 0, trace_len: 0, trace_h: 0 };
 /// The host tools' cells (no scope buffer there).
 #[cfg(not(target_os = "none"))]
 static mut HOST: [u8; BYTES] = [0; BYTES];
@@ -183,9 +198,172 @@ pub fn attach(mem: Option<(*mut u8, u32)>) {
                 s.shown = 0;
                 s.filling = 1;
                 s.ready = false;
+                s.all_count = 0;
+                s.trace_next = 0;
+                s.trace_len = 0;
+                s.trace_h = 0;
             }
         }
     }
+}
+
+/// Clear the stored thin curves without touching DPO's pixel counters.
+pub fn trace_clear() {
+    d().trace_next = 0;
+    d().trace_len = 0;
+    d().trace_h = 0;
+}
+
+/// Start a separate history when the graph height changes (combined view).
+pub fn trace_height(h: i16) {
+    let s = d();
+    if s.trace_h != h {
+        s.trace_next = 0;
+        s.trace_len = 0;
+        s.trace_h = h;
+    }
+}
+
+/// Store one captured screen trace per graph column. Keep the source trace's
+/// vertical span (packed midpoint + width), so rendering does not collapse
+/// each column's real samples to a single visibly jagged pixel.
+#[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
+pub fn trace_push(tr: &[(i16, i16); su::NCOL], h: i16, now: u32) {
+    let p = cntp();
+    if !ENABLED || p.is_null() {
+        return;
+    }
+    trace_height(h);
+    let s = d();
+    let slot = s.trace_next as usize;
+    let base = slot * TRACE_STRIDE;
+    for (i, &(a, b)) in tr.iter().enumerate() {
+        let packed = if a <= b && a > 0 && (b as usize) < ROWS {
+            let mid = a + (b - a) / 2;
+            let width = (b - a).min(127) as u16;
+            (width << 9) | mid as u16
+        } else {
+            0x01ff // midpoint 511 marks an empty column
+        };
+        unsafe { p.add(base + i * 2).cast::<u16>().write_unaligned(packed) };
+    }
+    unsafe { p.add(base + su::NCOL * 2).cast::<u32>().write_unaligned(now) };
+    s.trace_next = ((slot + 1) % TRACE_SLOTS) as u8;
+    s.trace_len = (s.trace_len as usize + 1).min(TRACE_SLOTS) as u8;
+}
+
+#[inline]
+fn trace_alpha(mode: u8, age: u32) -> u8 {
+    let tau = DECAY_MS[(mode.saturating_sub(1) as usize).min(DECAY_MS.len() - 1)];
+    if tau == 0 {
+        // INF means no colour fade. Keep old traces at their source colour.
+        return u8::MAX;
+    }
+    // Blend by the trace's actual age, rather than stepping through a small
+    // brightness table. Start at full channel colour and fade linearly to the
+    // graph background over four time constants.
+    let duration = tau.saturating_mul(4);
+    if age >= duration {
+        0
+    } else {
+        ((duration - age) * u8::MAX as u32 / duration) as u8
+    }
+}
+
+/// Compute each stored curve's fade colour once per screen repaint.
+#[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
+pub fn trace_alphas(mode: u8, now: u32) -> TraceAlphas {
+    let mut alphas = [0; TRACE_SLOTS];
+    if mode == 0 {
+        return alphas;
+    }
+    let p = cntp();
+    if p.is_null() {
+        return alphas;
+    }
+    let s = d();
+    for k in 0..s.trace_len as usize {
+        let slot = (s.trace_next as usize + TRACE_SLOTS - 1 - k) % TRACE_SLOTS;
+        let t = unsafe { p.add(slot * TRACE_STRIDE + su::NCOL * 2).cast::<u32>().read_unaligned() };
+        alphas[slot] = trace_alpha(mode, now.wrapping_sub(t));
+    }
+    alphas
+}
+
+/// Mark every currently visible historical curve for a colour refresh.
+#[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
+pub fn trace_dirty(alphas: &TraceAlphas) {
+    let p = cntp();
+    if p.is_null() {
+        return;
+    }
+    let s = d();
+    for col in 0..su::NCOL {
+        let mut hit = false;
+        for k in 0..s.trace_len as usize {
+            let slot = (s.trace_next as usize + TRACE_SLOTS - 1 - k) % TRACE_SLOTS;
+            let base = slot * TRACE_STRIDE;
+            let packed = unsafe { p.add(base + col * 2).cast::<u16>().read_unaligned() };
+            let mid = (packed & 0x01ff) as i16;
+            if mid != 0x01ff {
+                let width = (packed >> 9) as i16;
+                let lo = mid - width / 2;
+                let hi = lo + width;
+                mark(&mut s.dirty[col], lo as usize / 2);
+                mark(&mut s.dirty[col], hi as usize / 2);
+                if alphas[slot] == 0 {
+                    // Repaint the last visible position once when this trace
+                    // expires, then forget it so dim pixels cannot stick.
+                    unsafe { p.add(base + col * 2).cast::<u16>().write_unaligned(0x01ff) };
+                }
+                hit = true;
+            }
+        }
+        s.any |= hit;
+    }
+}
+
+/// Per-row colour map for one column, with the newest retained curve winning
+/// where traces overlap. Each older curve is blended toward the graph fill.
+#[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
+pub fn trace_colors(col: usize, alphas: &TraceAlphas, trace: Color, out: &mut [Color; ROWS]) -> Option<(i16, i16)> {
+    out.fill(su::C_FILL);
+    let p = cntp();
+    let s = d();
+    if p.is_null() || col >= su::NCOL {
+        return None;
+    }
+    let (mut out_lo, mut out_hi) = (i16::MAX, i16::MIN);
+    for k in 0..s.trace_len as usize {
+        let slot = (s.trace_next as usize + TRACE_SLOTS - 1 - k) % TRACE_SLOTS;
+        let alpha = alphas[slot];
+        if alpha == 0 {
+            continue;
+        }
+        let base = slot * TRACE_STRIDE;
+        let packed = unsafe { p.add(base + col * 2).cast::<u16>().read_unaligned() };
+        let mid = (packed & 0x01ff) as i16;
+        if mid != 0x01ff {
+            let width = (packed >> 9) as i16;
+            let span_lo = mid - width / 2;
+            let span_hi = span_lo + width;
+            for row in span_lo..=span_hi {
+                if row > 0 && (row as usize) < ROWS {
+                    let r = row as usize;
+                    if out[r] == su::C_FILL {
+                        out[r] = su::blend565(trace, su::C_FILL, alpha);
+                    }
+                }
+            }
+            out_lo = out_lo.min(span_lo);
+            out_hi = out_hi.max(span_hi);
+        }
+    }
+    (out_lo <= out_hi).then_some((out_lo, out_hi))
 }
 
 /// `get_px` of the rows a ..= b of column `i`, each at its own index of
@@ -272,6 +450,7 @@ pub fn get_px(i: usize, fy: i16) -> u8 {
 /// any are repainted.
 #[inline(never)] // .cold (link-native.x): a settings change only
 pub fn clear() {
+    trace_clear();
     if !ENABLED {
         return;
     }
@@ -286,6 +465,7 @@ pub fn clear() {
         s.shown = 0;
         s.filling = 1;
         s.ready = false;
+        s.all_count = 0;
         return;
     }
     for i in 0..su::NCOL {
@@ -320,6 +500,22 @@ pub fn begin(h: i16, now: u32, tau: u32) {
 #[inline(never)]
 pub fn begin_all(h: i16, now: u32) {
     begin_inner(h, now, 0, true);
+    let s = d();
+    if s.all_limit < 6 && !s.ready {
+        s.all_count = s.all_count.saturating_add(1);
+    }
+}
+
+#[inline]
+pub fn all_limit() -> u8 {
+    d().all_limit
+}
+
+#[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
+pub fn all_limit_step(up: bool) {
+    let s = d();
+    s.all_limit = if up { (s.all_limit + 1).min(6) } else { s.all_limit.saturating_sub(1) };
 }
 
 #[inline(never)]
@@ -334,6 +530,8 @@ fn begin_inner(h: i16, now: u32, tau: u32, all: bool) {
         d().all = all;
         d().shown = 0;
         d().filling = 1;
+        d().all_count = 0;
+        d().ready = false;
     }
     if all {
         return;
@@ -357,6 +555,7 @@ fn begin_inner(h: i16, now: u32, tau: u32, all: bool) {
 /// Replace the displayed batch with the completed hidden collection.
 /// Compare before swapping so unchanged pixels never need an erase pass.
 #[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
 fn all_publish() {
     let p = cntp();
     if p.is_null() { return; }
@@ -381,6 +580,8 @@ fn all_publish() {
     core::mem::swap(&mut s.shown, &mut s.filling);
     // SAFETY: the old displayed bank is now the hidden collection bank.
     unsafe { core::ptr::write_bytes(p.add(shown), 0, ALL_BYTES) };
+    s.all_count = 0;
+    s.ready = false;
 }
 
 /// Publish the collected set only after the last graph repaint completed.
@@ -470,7 +671,12 @@ pub fn pen(main: bool) -> Option<Pen> {
         return None;
     }
     let s = d();
-    let (at, len) = if s.all { (s.filling as usize * ALL_BYTES, ALL_BYTES) } else { (0, BYTES) };
+    let (at, len) = if s.all {
+        let bank = if s.all_limit == 6 { s.shown } else { s.filling };
+        (bank as usize * ALL_BYTES, ALL_BYTES)
+    } else {
+        (0, BYTES)
+    };
     // SAFETY: either regular cells or one of the two ALL bitmap banks.
     let m = unsafe { core::slice::from_raw_parts_mut(cntp().add(at), len) };
     let w = if main { s.w } else { s.w / 2 };
@@ -497,11 +703,21 @@ impl Pen {
             return;
         }
         if s.all {
+            if s.all_limit < 6 && s.ready {
+                return;
+            }
             let first = ((lo - 16) / 16).max(0) as usize;
             let last = ((hi - 17) / 16).max(0) as usize;
             for r in first..=last.min(2 * NC - 1) {
                 let px = i * (2 * NC) + r;
-                m[px / 8] |= 1 << (px & 7);
+                let mask = 1 << (px & 7);
+                if m[px / 8] & mask == 0 {
+                    m[px / 8] |= mask;
+                    if s.all_limit == 6 {
+                        mark(&mut s.dirty[i], r / 2);
+                        s.any = true;
+                    }
+                }
             }
             return;
         }
@@ -545,7 +761,7 @@ impl Pen {
 pub fn set_fed() {
     let s = d();
     s.fed = true;
-    if s.all {
+    if s.all && s.all_limit < 6 && s.all_count >= (2u8 << s.all_limit) {
         s.ready = true;
     }
 }
@@ -568,10 +784,13 @@ pub fn frame(tr: &[(i16, i16); su::NCOL], h: i16, now: u32, tau: u32) {
 pub fn frame_all(tr: &[(i16, i16); su::NCOL], h: i16, now: u32) {
     begin_all(h, now);
     frame_hits(tr);
-    d().ready = true;
+    let s = d();
+    if s.all_limit < 6 && s.all_count >= (2u8 << s.all_limit) {
+        s.ready = true;
+    }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn frame_hits(tr: &[(i16, i16); su::NCOL]) {
     let Some(mut p) = pen(true) else {
         return;
@@ -756,7 +975,7 @@ mod tests {
 
     #[test]
     fn fast_loops_match_plain() {
-        let mk = || Dpo { cnt: core::ptr::null_mut(), gen: 0, dirty: [(0, 0); su::NCOL], any: false, t_fade: 0, t_hit: 0, w: W, h: 281, all: false, shown: 0, filling: 1, ready: false, rng: 7, fed: false };
+        let mk = || Dpo { cnt: core::ptr::null_mut(), gen: 0, dirty: [(0, 0); su::NCOL], any: false, t_fade: 0, t_hit: 0, w: W, h: 281, all: false, shown: 0, filling: 1, ready: false, all_count: 0, all_limit: 0, rng: 7, fed: false, trace_next: 0, trace_len: 0, trace_h: 0 };
         let (mut rs, mut rm) = (mk(), std::vec![0u8; BYTES]);
         let m = cells().unwrap();
         let s = d();

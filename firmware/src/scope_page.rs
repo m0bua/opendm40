@@ -93,8 +93,8 @@ const PRESS_MS: u64 = 120;
 const FLASH_MS: u64 = 150;
 /// Halves: the tabs show on this many page entries after power-on.
 const INTRO_ENTRIES: u8 = 3;
-/// Persistence (Display tab: OFF, MIN, 1S, INF): layer period (ms).
-const PERSIST_MS: [u64; 4] = [0, 40, 500, u64::MAX];
+/// Persist > Fill: layer period for the same decay steps used by Fade / DPO.
+const PERSIST_MS: [u64; 7] = [100, 200, 300, 1000, 3000, 10_000, u64::MAX];
 /// Compact min/max history held in the unused half of recmem::XTRA.
 const WAIT_HIST_COLS: usize = 1024;
 
@@ -925,6 +925,20 @@ impl App {
     pub(super) fn sp_enter(&mut self, now: u64) {
         self.sp.flash_tb = self.scope.s.tb as u8;
         self.sp.flash_until = 0;
+        // FADE history is only useful while its graph is visible. Drop the
+        // old snapshots before the full page repaint, so stale traces from
+        // another page are not swept back across the graph on re-entry.
+        if self.sp.persist == 2 {
+            crate::scope_dpo::trace_clear();
+            crate::scope_dpo::discard();
+            let graph = su::graph();
+            graph.fade_now = now as u32;
+            graph.clear();
+            // Force one clean graph paint on entry. The FADE trace metadata
+            // shares the DPO loan, whose pending dirty columns may otherwise
+            // replay old phosphor damage as the new page is being drawn.
+            graph.invalidate();
+        }
         if self.sp.tap_mode == su::TAP_HALVES && self.sp.entries < INTRO_ENTRIES {
             self.sp.entries += 1;
             self.sp.tabs_until = now + GUIDE_MS;
@@ -934,6 +948,12 @@ impl App {
     /// Leaving the scope views: a drag / pinch in flight is ended (its
     /// settings applied, the acquisition no longer held), popups close.
     pub(super) fn sp_leave(&mut self, now: u64) {
+        if self.sp.persist == 2 && self.sp_on() {
+            // Stop the FADE history at the page boundary. A later visit gets
+            // a fresh history even if the DPO loan itself stayed allocated.
+            crate::scope_dpo::trace_clear();
+            crate::scope_dpo::discard();
+        }
         let live_pan = self.sp.touch.is_some_and(|t| {
             t.snap.run && !self.scope.rolling() && t.moving
                 && t.axis == Some(Axis::H) && t.item == 0 && t.pan != 0
@@ -1089,7 +1109,7 @@ impl App {
         const DPO_MORE: usize = 16;
         let h = if self.view == View::DmmScope { 301 - su::COMBINED_TOP } else { 281 };
         let tau = crate::scope_dpo::DECAY_MS[(self.sp.decay as usize).min(crate::scope_dpo::DECAY_MS.len() - 1)];
-        if self.sp.persist == 6 {
+        if self.sp.persist == 5 {
             crate::scope_dpo::begin_all(h as i16, self.now as u32);
         } else {
             crate::scope_dpo::begin(h as i16, self.now as u32, tau);
@@ -1099,7 +1119,10 @@ impl App {
         let k16 = ((h - 3) * 16) as f32 / 278.0;
         let hires = self.sp.hires;
         let mut w = f.data;
-        for k in 0..=DPO_MORE {
+        // ALL counts the captured curves before publishing a batch; feed one
+        // live trace per step so its 2..64 setting matches what it displays.
+        let more = if self.sp.persist == 5 { 0 } else { DPO_MORE };
+        for k in 0..=more {
             if k > 0 {
                 let Some(nx) = self.scope.dpo_next(&w) else {
                     break;
@@ -1127,8 +1150,8 @@ impl App {
 
     /// Repaint whatever changed (model diff, graph rows).
     pub(super) fn sp_update(&mut self, now: u64) {
-        // Persist DPO / HOT wants the record buffer's tail (scope::dpo_want).
-        self.scope.dpo_want(self.sp.persist >= 4);
+        // Fade / DPO / HOT / ALL want the record buffer's tail.
+        self.scope.dpo_want(self.sp.persist == 2 || self.sp.persist >= 3);
         // The wide graph on / off: set here (the scope view's full redraw
         // goes by App::repaint_strips, not sp_draw_static), then the whole
         // page again.
@@ -1217,11 +1240,10 @@ impl App {
         if self.sp.wait_cache && s.hpos != c.hpos {
             self.sp.wait_pan = 0;
         }
-        // Persistence: the previous frame joins the current layer (stock
-        // 4.3); layers swap every period; off in roll and STOP.
-        // Persist DPO / HOT (4 / 5): no layers (the digital phosphor, sp_render).
-        let pm = if live_pan || c.pan_valid || self.scope.rolling() || !s.run || self.sp.persist >= 4 { 0 } else { self.sp.persist as usize };
-        if pm == 0 {
+        // FILL keeps the original min/max layer behaviour. FADE and the
+        // pixel-phosphor modes use the loaned record tail instead.
+        let fill = self.sp.persist == 1 && !live_pan && !c.pan_valid && !self.scope.rolling() && s.run;
+        if !fill {
             c.ps_a = [su::EMPTY; su::NCOL];
             c.ps_b = [su::EMPTY; su::NCOL];
         } else {
@@ -1234,8 +1256,9 @@ impl App {
                     }
                 }
             }
-            if PERSIST_MS[pm] != u64::MAX && now >= c.ps_t {
-                c.ps_t = now + PERSIST_MS[pm];
+            let period = PERSIST_MS[(self.sp.decay as usize).min(PERSIST_MS.len() - 1)];
+            if period != u64::MAX && now >= c.ps_t {
+                c.ps_t = now + period;
                 c.ps_b = c.ps_a;
                 c.ps_a = [su::EMPTY; su::NCOL];
             }
@@ -1351,6 +1374,53 @@ impl App {
 
     /// Graph rows from the cache with the current settings (identity for a
     /// fresh frame; the drag / pinch preview otherwise).
+    #[inline(never)]
+    #[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
+    fn sp_fade_mode(&mut self, g: &mut su::Graph, h: i16, ident: bool) -> u8 {
+        crate::scope_dpo::attach(crate::scope::dpo_tail());
+        let mode = if crate::scope_dpo::ENABLED && self.sp.persist == 2 && ident && !self.scope.rolling() && self.scope.s.run && self.scope.dpo_mem() {
+            self.sp.decay + 1
+        } else {
+            0
+        };
+        if mode != 0 {
+            if g.fade == 0 {
+                // Starting FADE (including switching to it in-place) begins
+                // with an empty trace bank and a clean graph cache. This also
+                // prevents dirty columns left by another persist mode from
+                // being interpreted as FADE repaint work.
+                crate::scope_dpo::trace_clear();
+                crate::scope_dpo::discard();
+                g.fade_now = self.now as u32;
+                g.invalidate();
+            }
+            crate::scope_dpo::trace_height(h);
+        } else if g.fade != 0 {
+            crate::scope_dpo::trace_clear();
+        }
+        g.fade = mode;
+        mode
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
+    fn sp_fade_frame(&mut self, g: &mut su::Graph, mode: u8, h: i16, fresh: bool) {
+        if mode == 0 {
+            return;
+        }
+        let now = self.now as u32;
+        if fresh {
+            crate::scope_dpo::trace_push(&g.tr, h, now);
+        }
+        let elapsed = now.wrapping_sub(g.fade_now);
+        let due = elapsed >= 50;
+        if fresh || due {
+            g.fade_now = now;
+            let alphas = crate::scope_dpo::trace_alphas(mode, now);
+            crate::scope_dpo::trace_dirty(&alphas);
+        }
+    }
+
     #[cfg_attr(target_os = "none", optimize(speed))]
     pub(super) fn sp_render(&mut self) {
         let c = cache();
@@ -1360,7 +1430,7 @@ impl App {
             g.clear();
             return;
         }
-        let s = &self.scope.s;
+        let s = self.scope.s;
         let (ky, kx, hpos) = self.sp_view();
         let vpan = self.sp.touch.filter(|t| {
             t.snap.run && t.moving && t.axis == Some(Axis::V) && t.item == 0
@@ -1371,6 +1441,8 @@ impl App {
         let zr = (140 + pos) as f32;
         let d_pos = pos - c.pos;
         let gky = if (self.scope.gen_vdiv as usize) < su::VDIV_VAL.len() { 1.0 } else { ky };
+        let ident = d_pos == 0 && hpos == c.hpos && ky == 1.0 && kx == 1.0;
+        let fade_mode = self.sp_fade_mode(g, h as i16, ident);
         for j in 0..su::NCOL {
             let fy = |(a, b): (i16, i16)| if a > b { su::EMPTY } else { (su::trace_fy(h, a as i32), su::trace_fy(h, b as i32)) };
             let cols = preview_cols(c, j as i32, hpos, kx);
@@ -1390,28 +1462,22 @@ impl App {
             g.c2[j] = fy(preview_rows(c, &c.c2seg, cols, (self.ch2.pos - c.c2pos) as i32, 1.0, 0.0));
             let (pa, pb) = (c.ps_a[j], c.ps_b[j]);
             let (lo, hi) = (pa.0.min(pb.0), pa.1.max(pb.1));
-            g.ps[j] = if expanded_pan || lo > hi || d_pos != 0 || hpos != c.hpos || ky != 1.0 || kx != 1.0 {
+            g.ps[j] = if fade_mode != 0 || expanded_pan || lo > hi || d_pos != 0 || hpos != c.hpos || ky != 1.0 || kx != 1.0 {
                 su::EMPTY
             } else {
                 (su::trace_fy(h, lo as i32), su::trace_fy(h, hi as i32))
             };
         }
-        // The digital phosphor (Persist DPO / HOT): CH1 from its counts, fed
-        // with each fresh frame's rows; a preview (drag, pinch), roll and
-        // STOP show the plain trace (and forget the counts).
         let fresh = core::mem::replace(&mut c.fresh, false);
-        let ident = d_pos == 0 && hpos == c.hpos && ky == 1.0 && kx == 1.0;
-        // Its counts live in the record buffer's tail while the scope lends
-        // it (scope::dpo_tail: not in roll, the wave view, the log).
-        crate::scope_dpo::attach(crate::scope::dpo_tail());
-        let dm = if crate::scope_dpo::ENABLED && self.sp.persist >= 4 && ident && !self.scope.rolling() && s.run && self.scope.dpo_mem() { self.sp.persist - 3 } else { 0 };
+        self.sp_fade_frame(g, fade_mode, h as i16, fresh);
+        let dm = if crate::scope_dpo::ENABLED && self.sp.persist >= 3 && ident && !self.scope.rolling() && s.run && self.scope.dpo_mem() { self.sp.persist - 2 } else { 0 };
         if dm != 0 {
             // Fed from the record by sp_frame (sp_dpo_hits); else (the
             // comparator / sin(x)/x frames) from the whole rows here.
             if fresh && !crate::scope_dpo::take_fed() {
                 let tau = crate::scope_dpo::DECAY_MS[(self.sp.decay as usize).min(crate::scope_dpo::DECAY_MS.len() - 1)];
                 crate::prof::enter(crate::prof::DFADE);
-                if self.sp.persist == 6 {
+                if self.sp.persist == 5 {
                     crate::scope_dpo::frame_all(&g.tr, h as i16, self.now as u32);
                 } else {
                     crate::scope_dpo::frame(&g.tr, h as i16, self.now as u32, tau);

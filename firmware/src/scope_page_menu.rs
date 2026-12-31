@@ -768,12 +768,16 @@ impl App {
             }
             su::MfHit::Cursor(axis) => self.sp_cur_toggle(axis),
             su::MfHit::Decay(up) => {
-                let n = crate::scope_dpo::DECAY_MS.len() as u8;
-                self.sp.decay = if up { (self.sp.decay + 1).min(n - 1) } else { self.sp.decay.saturating_sub(1) };
+                if self.sp.persist == 5 {
+                    crate::scope_dpo::all_limit_step(up);
+                } else {
+                    let n = crate::scope_dpo::DECAY_MS.len() as u8;
+                    self.sp.decay = if up { (self.sp.decay + 1).min(n - 1) } else { self.sp.decay.saturating_sub(1) };
+                }
                 self.sp_settings_changed();
             }
             su::MfHit::Persist(i) => {
-                self.sp.persist = i.min(if crate::scope_dpo::ENABLED { 6 } else { 3 });
+                self.sp.persist = i.min(if crate::scope_dpo::ENABLED { 5 } else { 2 });
                 self.sp_settings_changed();
             }
             su::MfHit::Rising(r) => {
