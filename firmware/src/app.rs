@@ -1097,7 +1097,11 @@ impl App {
     #[inline(never)]
     fn repaint_strips(&mut self) -> bool {
         let ok = match self.view {
-            View::Menu | View::Settings | View::Gen | View::Scope => true,
+            // FADE composes a history of traces per graph column. The strip
+            // buffer is only one row high, so strip repaint would repeat the
+            // full history composition 320 times and can stall the main loop.
+            View::Menu | View::Settings | View::Gen => true,
+            View::Scope => self.sp.persist != 2,
             View::Range => self.dmm.hy_mode() != 15 && !self.dmm.pw.on,
             _ => false,
         };

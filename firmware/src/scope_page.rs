@@ -922,6 +922,7 @@ impl App {
     /// A scope page (Scope / DMM+Scope) is entered: no flash for the
     /// timebase it opens with; Halves: the intro tabs on the first entries.
     #[inline(never)] // size
+    #[cfg_attr(target_os = "none", link_section = ".text.tcor_cold")]
     pub(super) fn sp_enter(&mut self, now: u64) {
         self.sp.flash_tb = self.scope.s.tb as u8;
         self.sp.flash_until = 0;
